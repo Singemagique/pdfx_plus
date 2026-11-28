@@ -58,8 +58,9 @@ function pdfiumWasmPath(): string {
 /**
  * The Tesseract core and the bundled languages. Packaged: `resources/ocr/` and
  * `resources/ocr/tessdata/`, copied there by electron-builder `extraResources` (never in the
- * asar). Dev and tests: the same files straight from node_modules. The utility process checks every
- * one against the compiled manifest before it uses it.
+ * asar). Dev and tests: the same files where extraResources takes them from (the core in
+ * vendor/tesseract-core, the data in node_modules). The utility process checks every one against
+ * the compiled manifest before it uses it.
  */
 export function ocrEnginePaths(): Omit<OcrPaths, 'pdfiumWasm'> {
   // Plus the downloaded / installed / admin-provisioned catalogue languages main has verified

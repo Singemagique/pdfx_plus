@@ -30,7 +30,8 @@ mkdir -p "$WORK/in" "$OUT"
 
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 curl -fsSL --retry 3 -o "$WORK/in/tesseract.tar.gz" "$TESSERACT_URL"
-[ "$(gzip -dc "$WORK/in/tesseract.tar.gz" | git get-tar-commit-id)" = "$TESSERACT_COMMIT" ] ||
+# git reads only the first tar header and leaves; gzip's "Broken pipe" after that is expected.
+[ "$(gzip -dc "$WORK/in/tesseract.tar.gz" 2>/dev/null | git get-tar-commit-id)" = "$TESSERACT_COMMIT" ] ||
   { echo "tesseract: the archive is not commit $TESSERACT_COMMIT" >&2; exit 1; }
 if [ "$(sha "$WORK/in/tesseract.tar.gz")" != "$TESSERACT_SHA256" ]; then
   # Diagnosable rather than silent: the tree hash inside the container still decides.

@@ -11,12 +11,16 @@ cd "$W"
 
 # A content hash of an extracted tree: SHA-256 over the sorted `sha256sum` listing of every file.
 # Independent of how the archive was compressed, so it pins what is built, not the tarball bytes.
+# It covers regular files only, so `unpack` refuses a tree with anything else but directories in it
+# (a symlink would be outside the pin; neither pinned archive has one).
 treehash() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1; }
 unpack() { # name archive pin
   mkdir "$W/$1.x"
   tar xzf "$2" -C "$W/$1.x"
   mv "$W/$1.x"/* "$W/$1" && rmdir "$W/$1.x"
-  local got
+  local got odd
+  odd=$(find "$W/$1" ! -type f ! -type d)
+  [ -z "$odd" ] || { echo "$1: not a regular file or directory: $odd" >&2; exit 1; }
   got=$(treehash "$W/$1")
   [ "$got" = "$3" ] || { echo "$1: source tree hash $got differs from the pin $3" >&2; exit 1; }
 }

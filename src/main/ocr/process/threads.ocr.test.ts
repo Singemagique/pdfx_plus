@@ -1,5 +1,5 @@
 // Tier 1: the REAL raster AND recognize thread entries (bundled the way `?modulePath` bundles them,
-// under the production heap caps) with the real engine from node_modules, under the coordinator:
+// under the production heap caps) with the real engine (the vendored core), under the coordinator:
 // the posted WebAssembly.Module reaching the recognize thread, transferred grey bitmaps recognised
 // and mapped into the page's display frame, on a /Rotate 0 and a /Rotate 90 page with text drawn
 // upright in that frame, and every thread's tripwire counter at 0. (The selftest suite covers the

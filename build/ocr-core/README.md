@@ -75,8 +75,10 @@ hold:
 2. `0002-wasm-simd128-int8-kernel.patch`: a native SIMD128 int8 matrix kernel in place of the SSE4.1
    one, which runs slowly through Emscripten's SSE emulation (it is about half of recognition
    time). Integer sums are exact and the float expression is the SSE kernel's, so the hOCR is
-   byte-identical to the unpatched build; recognition is about 6% faster than tesseract.js-core
-   7.0.0 instead of about 20% slower.
+   byte-identical to the unpatched build. Speed: on par with tesseract.js-core 7.0.0. Three local
+   comparisons over the same ten pages, on a Windows machine that was busy for at least two of
+   them, took 0.87, 0.87 and 0.99 of its total time, too wide a spread to promise a gain. The
+   unpatched build took 1.07 in the one comparison that timed all three cores together.
 
 Both are PDFx modifications of Apache-2.0 Tesseract, listed as such in `THIRD_PARTY_NOTICES.md`.
 

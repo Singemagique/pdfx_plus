@@ -102,7 +102,7 @@ async function input(
 }
 
 describe('tier 1: the real engine on the synth presets', () => {
-  it('runs the exact bytes the app ships (node_modules = manifest = resources/ocr)', () => {
+  it('runs the exact bytes the app ships (vendor + node_modules = manifest = resources/ocr)', () => {
     for (const f of [ENGINE_CORE.js, ENGINE_CORE.wasm, ...Object.values(ENGINE_DATA)])
       verifyBytes(new Uint8Array(readFileSync(join(REPO_ROOT, f.source))), f, f.file)
   })

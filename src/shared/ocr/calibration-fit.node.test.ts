@@ -1,5 +1,5 @@
 // Tier 0 (DESIGN.md §3.9.3 "calibration monotonicity", §3.4.6): the isotonic fit, its 21-point
-// table, and the committed table for tess-core 7 simd with the thresholds read off it.
+// table, and the committed table for the current engine with the thresholds read off it.
 
 import { describe, expect, it } from 'vitest'
 
