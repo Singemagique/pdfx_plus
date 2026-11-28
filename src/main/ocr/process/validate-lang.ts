@@ -8,10 +8,16 @@
 // The trial, in order (any failure ends it): the file has exactly the size and SHA-256 main staged;
 // its table of contents is a traineddata with an LSTM model and no embedded lang.config; the
 // SHA-checked core loads; Init returns 0; one Recognize of a small built-in text strip returns 0;
-// the hOCR it produced parses (the language code is in it); and the engine printed nothing on
-// stderr throughout. The no-network tripwire is installed in this realm as in every OCR realm.
+// the hOCR it produced parses; and the engine printed nothing on stderr throughout. (Main cut any
+// lang.config out before it staged the file; a file that still has one was not staged by it.) The
+// no-network tripwire is installed in this realm as in every OCR realm.
 
-import { createTess, fullPageParams, TessError } from '../../../shared/ocr/engine/tess-core'
+import {
+  createTess,
+  fullPageParams,
+  TessError,
+  type TessFactory
+} from '../../../shared/ocr/engine/tess-core'
 import type { GrayImage } from '../../../shared/ocr/engine/types'
 import { parseHocr } from '../../../shared/ocr/hocr'
 import {
@@ -71,9 +77,16 @@ const fail = (reason: ValidateFailure): { ok: false; reason: ValidateFailure } =
   reason
 })
 
+/** Where the trial's engine comes from: the SHA-checked core (a scripted one in tests). */
+export interface TrialEngine {
+  compileCore(dir: string): Promise<WebAssembly.Module>
+  loadGlue(dir: string): TessFactory
+}
+
 /** Run the trial for one `validateLang` message. Resolves with the answer; never rejects. */
 export async function validateLanguage(
-  data: unknown
+  data: unknown,
+  engine: TrialEngine = { compileCore, loadGlue }
 ): Promise<{ ok: true } | { ok: false; reason: ValidateFailure }> {
   let req: ReturnType<typeof parseMainToValidate>['validateLang']
   try {
@@ -91,11 +104,11 @@ export async function validateLanguage(
   if (isGzip(raw)) return fail('not-traineddata')
   const problem = checkUntrustedTraineddata(raw)
   if (problem) return fail(problem)
-  let factory: ReturnType<typeof loadGlue>
+  let factory: TessFactory
   let wasmModule: WebAssembly.Module
   try {
-    wasmModule = await compileCore(req.ocrCore)
-    factory = loadGlue(req.ocrCore)
+    wasmModule = await engine.compileCore(req.ocrCore)
+    factory = engine.loadGlue(req.ocrCore)
   } catch {
     return fail('engine')
   }

@@ -6,6 +6,7 @@
 // pages that needed it are recognised again with the languages they asked for.
 
 import { useState } from 'react'
+import type { LangPackInfo } from '../../../../shared/ocr/lang-packs'
 import { useLangPacks, useOcrStore, useOcrSummary } from '../../ocr/OcrContext'
 import { missingLangs, needsLanguageCopy, type OcrPageView } from '../../ocr/ocr-ui'
 import { LangDownloadPrompt } from './LangDownloadPrompt'
@@ -35,6 +36,10 @@ export function OcrSummaryPopover({ anchor, docId, onClose }: Props): React.JSX.
       .map((v) => v.key)
     if (keys.length > 0) store?.recognize([...new Set(keys)], { langs: [...langs] })
   }
+  const downloadableOf = (missing: readonly string[]): LangPackInfo | undefined =>
+    missing
+      .map((code) => packSnap.list.find((l) => l.code === code))
+      .find((l) => l !== undefined && l.origin !== 'user')
   const docs = docId ? summary.docs.filter((d) => d.docId === docId) : summary.docs
   const groups = docs.filter((d) => d.issues.length > 0)
   const many = !docId && groups.length > 1
@@ -42,7 +47,9 @@ export function OcrSummaryPopover({ anchor, docId, onClose }: Props): React.JSX.
     const issue = p.issue!
     const needs = issue.kind === 'needs-language'
     const missing = needs ? missingLangs(p.state.langs, installed) : []
-    const first = missing.length > 0 ? packSnap.list.find((l) => l.code === missing[0]) : undefined
+    // The first one PDFx can download: the user's own files have no download (only they have the
+    // file), and must not hide the download of a catalogue language listed after them.
+    const first = downloadableOf(missing)
     const rowKey = `${p.docId}|${p.key}`
     const prompt =
       asking && asking.key === rowKey
@@ -53,7 +60,7 @@ export function OcrSummaryPopover({ anchor, docId, onClose }: Props): React.JSX.
         <span className="ocr-summary-page">Page {p.number}</span>
         <span className="ocr-summary-text">{needs ? needsLanguageCopy(missing) : issue.text}</span>
         <span className="ocr-summary-actions">
-          {needs && first && first.origin !== 'user' && !prompt && (
+          {needs && first && !prompt && (
             <button
               className="sign-link"
               onClick={() => setAsking({ key: rowKey, code: first.code })}
@@ -112,12 +119,12 @@ export function OcrSummaryPopover({ anchor, docId, onClose }: Props): React.JSX.
               onCancel={() => setAsking(null)}
               onInstalled={(code) => {
                 const rest = missingLangs(p.state.langs, new Set([...installed, code]))
-                const next =
-                  rest.length > 0 ? packSnap.list.find((l) => l.code === rest[0]) : undefined
+                const next = downloadableOf(rest)
                 if (next) setAsking({ key: rowKey, code: next.code })
                 else {
                   setAsking(null)
-                  if (p.state.langs) retryNeeding(p.state.langs)
+                  // Still missing one of the user's own files: nothing to retry with yet.
+                  if (p.state.langs && rest.length === 0) retryNeeding(p.state.langs)
                 }
               }}
             />

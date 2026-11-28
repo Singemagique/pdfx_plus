@@ -6,7 +6,7 @@
 //   parses, no stderr → accepted.
 // - eng truncated, random bytes, a bare header, eng with its LSTM model overwritten, eng with an
 //   embedded lang.config: refused, without the engine printing anything first where the table of
-//   contents already says no.
+//   contents already says no. With that lang.config cut out, as main does first, it is accepted.
 
 import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -15,7 +15,11 @@ import { dirname, join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterAll, describe, expect, it } from 'vitest'
 
-import { readTessdataToc, TESSDATA_LSTM } from '../../../shared/ocr/tessdata-header'
+import {
+  readTessdataToc,
+  stripLangConfig,
+  TESSDATA_LSTM
+} from '../../../shared/ocr/tessdata-header'
 import { REPO_ROOT } from '../test-utils/engine-harness'
 import { ENGINE_CORE, ENGINE_DATA } from './engine-manifest'
 import { trialStrip, validateLanguage } from './validate-lang'
@@ -99,6 +103,12 @@ describe('the trial of an unverified language file (real core)', () => {
       off += b.length
     }
     expect(await trial('config', out)).toEqual({ ok: false, reason: 'has-config' })
+    // What main stages instead: every other component byte for byte, and a working model again.
+    const stripped = stripLangConfig(out)
+    if ('problem' in stripped) throw new Error(stripped.problem)
+    const at = (b: Uint8Array, i: number): string => sha(b.slice(...component(b, i)))
+    for (const i of toc.components.keys()) expect(at(stripped.bytes, i), `${i}`).toBe(at(ENG, i))
+    expect(await trial('stripped', stripped.bytes)).toEqual({ ok: true })
 
     const path = join(tmp, 'swapped.part')
     writeFileSync(path, ENG)

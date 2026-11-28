@@ -11,7 +11,11 @@ import {
   parseValidateToMain,
   type ValidateRequest
 } from '../../shared/ocr/protocol'
-import { checkUntrustedTraineddata, readTessdataToc } from '../../shared/ocr/tessdata-header'
+import {
+  checkUntrustedTraineddata,
+  readTessdataToc,
+  stripLangConfig
+} from '../../shared/ocr/tessdata-header'
 import { VALIDATE_SERVICE_NAME, validateInChild, type ValidateHostDeps } from './lang-validate'
 import { fakeTraineddata } from '../../shared/ocr/test-utils/fake-traineddata'
 import type { ChildLike, ForkOptions } from './supervisor'
@@ -143,6 +147,19 @@ describe('validateInChild', () => {
     expect(b.children[0].killed).toBe(1)
   })
 
+  it('timed out before it had spawned: killed as soon as it does, and never sent the file', async () => {
+    vi.useFakeTimers()
+    const { d, children } = deps({ timeoutMs: 1000 })
+    const p = validateInChild(d, REQ)
+    await vi.advanceTimersByTimeAsync(1001)
+    expect(await p).toEqual({ ok: false, reason: 'timeout' })
+    const [c] = children
+    expect(c.killed).toBe(0) // no pid to kill yet
+    c.emit('spawn')
+    expect(c.posted).toEqual([])
+    expect(c.killed).toBe(1)
+  })
+
   it('a fork that throws is "engine-unavailable"; trials run one at a time', async () => {
     const bad = deps({
       fork: () => {
@@ -210,5 +227,63 @@ describe('the table of contents of an unverified file', () => {
       v.setBigInt64(4 + 8 * i, new DataView(le.buffer).getBigInt64(4 + 8 * i, true), false)
     const toc = readTessdataToc(be)
     expect('components' in toc && [...toc.components.keys()]).toEqual([17, 23])
+  })
+
+  it('refuses a layout the engine would read differently: components not back to back, in order', () => {
+    const at = (f: Uint8Array, entry: number, offset: number): Uint8Array => {
+      const out = new Uint8Array(f)
+      new DataView(out.buffer).setBigInt64(4 + 8 * entry, BigInt(offset), true)
+      return out
+    }
+    const f = fakeTraineddata([17, 21, 23], 100)
+    const header = 4 + 8 * 24
+    expect(checkUntrustedTraineddata(f)).toBeNull()
+    // Descending offsets.
+    expect(checkUntrustedTraineddata(at(f, 21, header + 250))).toBe('not-traineddata')
+    // An offset inside the table (with another component where the table ends).
+    expect(checkUntrustedTraineddata(at(f, 21, 4))).toBe('not-traineddata')
+    expect(checkUntrustedTraineddata(at(f, 17, 4))).toBe('not-traineddata')
+    // A gap before the first component: Tesseract reads from the end of the table regardless.
+    expect(checkUntrustedTraineddata(at(f, 17, header + 8))).toBe('not-traineddata')
+  })
+
+  it('stripLangConfig cuts component 0 out and keeps every other byte, in either byte order', () => {
+    const entry = (b: Uint8Array, i: number, le = true): number =>
+      Number(new DataView(b.buffer, b.byteOffset).getBigInt64(4 + 8 * i, le))
+    const header = 4 + 8 * 24
+    const le = fakeTraineddata([0, 17, 23], 100)
+    const swapped = new Uint8Array(le)
+    const v = new DataView(swapped.buffer)
+    v.setInt32(0, 24, false)
+    for (let i = 0; i < 24; i++) v.setBigInt64(4 + 8 * i, BigInt(entry(le, i)), false)
+    for (const [f, little] of [
+      [le, true],
+      [swapped, false]
+    ] as const) {
+      const before = new Uint8Array(f)
+      expect(checkUntrustedTraineddata(f)).toBe('has-config')
+      const r = stripLangConfig(f)
+      if ('problem' in r) throw new Error(r.problem)
+      expect(r.stripped).toBe(true)
+      expect([0, 17, 23, 5].map((i) => entry(r.bytes, i, little))).toEqual([
+        -1,
+        header,
+        header + 100,
+        -1
+      ])
+      expect(Buffer.from(r.bytes.subarray(header))).toEqual(Buffer.from(f.subarray(header + 100)))
+      expect(checkUntrustedTraineddata(r.bytes)).toBeNull()
+      expect(Buffer.from(f)).toEqual(Buffer.from(before)) // the input is left alone
+    }
+    // An empty lang.config is an entry all the same.
+    const empty = fakeTraineddata([17, 23], 100)
+    new DataView(empty.buffer).setBigInt64(4, BigInt(header), true)
+    expect(checkUntrustedTraineddata(empty)).toBe('has-config')
+    const e = stripLangConfig(empty)
+    expect('bytes' in e && checkUntrustedTraineddata(e.bytes)).toBeNull()
+    // Nothing to strip: the same bytes back. Not a traineddata: the reason.
+    const plain = fakeTraineddata([17])
+    expect(stripLangConfig(plain)).toEqual({ bytes: plain, stripped: false })
+    expect(stripLangConfig(new Uint8Array(3))).toEqual({ problem: 'not-traineddata' })
   })
 })

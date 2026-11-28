@@ -17,6 +17,7 @@ import {
   INSTALL_INVALID,
   INSTALL_REFUSED,
   INSTALL_REFUSED_HINT,
+  INSTALL_UNTESTED,
   NOT_VERIFIED,
   UNTRUSTED_COPY,
   consentCopy,
@@ -83,6 +84,8 @@ class FakeLangApi implements LangPacksApi {
   installResult: LangInstallResult = { ok: false, error: 'unknown-file' }
   /** What Install anyway answers (the trial in main). */
   untrustedResult: LangInstallResult = { ok: true, code: 'qab_cdef' }
+  /** Holds Install anyway's answer (the trial is running) until it resolves. */
+  trial: Promise<void> = Promise.resolve()
   untrusted: string[] = []
   discarded: string[] = []
   removed: string[] = []
@@ -109,6 +112,7 @@ class FakeLangApi implements LangPacksApi {
   }
   async installUntrusted(token: string): Promise<LangInstallResult> {
     this.untrusted.push(token)
+    await this.trial
     const r = this.untrustedResult
     if (r.ok)
       this.items = [
@@ -402,13 +406,33 @@ describe('Install from file…', () => {
   })
 })
 
+const NEEDS = {
+  ok: false,
+  error: 'needs-confirmation',
+  token: 'f'.repeat(32),
+  fileName: 'My Model',
+  bytes: 9000,
+  settingsIgnored: false
+} as const satisfies LangInstallResult
+
+/** One of the user's own files, as main lists it. */
+const own = (code = 'qab_cdef', name = 'My Model'): LangPackInfo => ({
+  code,
+  name,
+  nativeName: name,
+  origin: 'user',
+  bytes: 9000,
+  host: '',
+  url: '',
+  state: 'installed'
+})
+
 describe('Install from file… of a file PDFx can’t verify (D6)', () => {
-  const NEEDS: LangInstallResult = {
-    ok: false,
-    error: 'needs-confirmation',
-    token: 'f'.repeat(32),
-    fileName: 'My Model',
-    bytes: 9000
+  const openQuestion = async (): Promise<void> => {
+    await openDialog()
+    await click(button('+ Add language'))
+    await click(button('Install from file…'))
+    expect(q('.ocr-untrusted')).not.toBeNull()
   }
 
   it('asks first, with Cancel as the default; Cancel discards the staged file', async () => {
@@ -463,6 +487,255 @@ describe('Install from file… of a file PDFx can’t verify (D6)', () => {
     await click(button(UNTRUSTED_COPY.confirm))
     expect(q('.ocr-picker-footer [role="status"]')?.textContent).toBe(INSTALL_INVALID)
     expect(chips()).toEqual(['English'])
+    // The note is about that file: typing in the search puts it away.
+    await type(q<HTMLInputElement>('input[aria-label="Search languages"]')!, 'it')
+    expect(q('.ocr-picker-footer [role="status"]')).toBeNull()
+  })
+
+  it('a trial that could not run does not blame the file', async () => {
+    api.installResult = NEEDS
+    for (const fails of [false, true]) {
+      if (fails)
+        api.installUntrusted = async () => {
+          throw new Error('the call itself failed')
+        }
+      else api.untrustedResult = { ok: false, error: 'untested' }
+      await openQuestion()
+      await click(button(UNTRUSTED_COPY.confirm))
+      expect(q('.ocr-picker-footer [role="status"]')?.textContent).toBe(INSTALL_UNTESTED)
+      expect(INSTALL_UNTESTED).not.toContain('isn’t a working')
+      expect(chips()).toEqual(['English'])
+      await act(async () => root.render(createElement('div')))
+    }
+  })
+
+  it('says when the file’s own engine settings are left out, and only then', async () => {
+    api.installResult = NEEDS
+    await openQuestion()
+    expect(q('.ocr-untrusted')!.textContent).not.toContain('lang.config')
+    await click(button(UNTRUSTED_COPY.cancel))
+    api.installResult = { ...NEEDS, settingsIgnored: true }
+    await click(button('Install from file…'))
+    expect(q('.ocr-untrusted')!.textContent).toContain(UNTRUSTED_COPY.settingsIgnored)
+  })
+
+  it('nothing else goes ahead while the question is open or the file is being tested', async () => {
+    api.installResult = NEEDS
+    let finish!: () => void
+    api.trial = new Promise((res) => (finish = res))
+    await openDialog()
+    const recognize = (): HTMLButtonElement => button(/^Recognize \d+ pages?$/)!
+    expect(recognize().disabled).toBe(false)
+    await click(button('+ Add language'))
+    await click(button('Install from file…'))
+    expect(recognize().disabled).toBe(true)
+    await click(button(UNTRUSTED_COPY.confirm))
+    expect(q('.ocr-untrusted [role="status"]')?.textContent).toBe(UNTRUSTED_COPY.testing)
+    expect(recognize().disabled).toBe(true)
+    expect(button('+ Add language')!.disabled).toBe(true)
+    await act(async () => {
+      finish()
+      await settle()
+    })
+    expect(recognize().disabled).toBe(false)
+    expect(chips()).toEqual(['English', `My Model${NOT_VERIFIED}`])
+    // Answered by Install anyway: closing the picker afterwards declined nothing.
+    expect(api.discarded).toEqual([])
+  })
+
+  it('closing the dialog with the question open discards the staged file at once', async () => {
+    api.installResult = NEEDS
+    await openQuestion()
+    expect(api.discarded).toEqual([])
+    await act(async () => root.render(createElement('div')))
+    expect(api.discarded).toEqual([NEEDS.token])
+    // Declined already: closing afterwards does not answer twice.
+    await openQuestion()
+    await click(button(UNTRUSTED_COPY.cancel))
+    await act(async () => root.render(createElement('div')))
+    expect(api.discarded).toEqual([NEEDS.token, NEEDS.token])
+  })
+
+  it('closing the dialog during the trial discards nothing: main has the answer already', async () => {
+    api.installResult = NEEDS
+    api.trial = new Promise(() => {})
+    await openQuestion()
+    await click(button(UNTRUSTED_COPY.confirm))
+    await act(async () => root.render(createElement('div')))
+    expect(api.discarded).toEqual([])
+    expect(api.untrusted).toEqual([NEEDS.token])
+  })
+
+  it('a file dialog that outlives this one: its staged file is discarded too', async () => {
+    let answer!: (r: LangInstallResult) => void
+    api.installFromFile = () => new Promise((res) => (answer = res))
+    await openDialog()
+    await click(button('+ Add language'))
+    await click(button('Install from file…'))
+    await act(async () => root.render(createElement('div')))
+    expect(api.discarded).toEqual([])
+    await act(async () => {
+      answer(NEEDS)
+      await settle()
+    })
+    expect(api.discarded).toEqual([NEEDS.token])
+  })
+
+  it('closing the picker, or a chip’s [Download], answers the question with no: never stuck', async () => {
+    await store.setSettings({ 'ocr.languages': ['eng', 'rus'] })
+    api.installResult = NEEDS
+    await openQuestion()
+    await click(button('+ Add language'))
+    expect(q('.ocr-picker')).toBeNull()
+    expect(api.discarded).toEqual([NEEDS.token])
+    expect(button(/^Recognize \d+ pages?$/)!.disabled).toBe(false)
+    await click(button('+ Add language'))
+    expect(q('.ocr-untrusted')).toBeNull()
+    await click(button('Install from file…'))
+    await click(q('.ocr-lang-chip-download'))
+    expect(q('.ocr-untrusted')).toBeNull()
+    expect(q('.ocr-lang-prompt')).not.toBeNull()
+    expect(api.discarded).toEqual([NEEDS.token, NEEDS.token])
+    expect(button(/^Recognize \d+ pages?$/)!.disabled).toBe(false)
+  })
+
+  it('Remove also takes the file out of the saved languages (English when none is left)', async () => {
+    for (const [saved, left] of [
+      [['deu', 'qab_cdef'], ['deu']],
+      [['qab_cdef'], ['eng']]
+    ]) {
+      api.items = [...api.items.filter((l) => l.origin !== 'user'), own()]
+      await packs.refresh()
+      await store.setSettings({ 'ocr.languages': saved })
+      await settle()
+      await openDialog()
+      // Chosen: the picker offers it (with Remove) once its chip is taken off.
+      const xs = (): HTMLButtonElement[] => [
+        ...container.querySelectorAll<HTMLButtonElement>('.ocr-lang-x')
+      ]
+      if (saved.length === 1) {
+        await click(button('+ Add language'))
+        await click(button('Deutsch — German'))
+        await click(xs()[0])
+      } else await click(xs()[1])
+      await click(button('+ Add language'))
+      await click(q('.ocr-picker-remove'))
+      expect(api.removed.at(-1)).toBe('qab_cdef')
+      expect(current['ocr.languages']).toEqual(left)
+      expect(q('.ocr-picker-footer [role="status"]')?.textContent).toBe(
+        'Removed “My Model” (not verified).'
+      )
+      await act(async () => root.render(createElement('div')))
+    }
+  })
+
+  it('a download prompt never installs an unverified file: its staged copy is discarded', async () => {
+    api.installResult = NEEDS
+    await startRussian()
+    await act(async () => {
+      api.finish('rus', { ok: false, error: 'proxy-auth' })
+      await settle()
+    })
+    await click(q('.ocr-lang-prompt .ocr-lang-install'))
+    expect(api.discarded).toEqual([NEEDS.token])
+    expect(api.untrusted).toEqual([])
+    expect(q('.ocr-lang-manual [role="status"]')?.textContent).toBe(
+      'That file isn’t PDFx’s Russian language data. Russian needs rus.traineddata.gz, from the address above.'
+    )
+    // One of the user's own files, picked again by mistake: named as theirs, marked, never its code.
+    api.items = [...api.items, own()]
+    await act(async () => {
+      await packs.refresh()
+      await settle()
+    })
+    api.installResult = { ok: true, code: 'qab_cdef' }
+    await click(q('.ocr-lang-prompt .ocr-lang-install'))
+    expect(q('.ocr-lang-manual [role="status"]')?.textContent).toBe(
+      'That file is your own language file “My Model” (not verified); it’s installed. Russian needs rus.traineddata.gz.'
+    )
+  })
+})
+
+describe('one of the user’s own files that is gone', () => {
+  // A code no list in this file has named: what a restart after the file changed looks like.
+  const GONE = 'qeb_znzd'
+
+  it('its chip and the warning never show the internal code, and offer no download', async () => {
+    await store.setSettings({ 'ocr.languages': ['eng', GONE] })
+    await settle()
+    await openDialog()
+    expect(chips()).toEqual(['English', 'Your language file · not installed'])
+    expect(q('.ocr-lang-chip-download')).toBeNull()
+    expect(q('.ocr-lang-missing')?.textContent).toBe(
+      'A language file you added is no longer available. Add it again with Install from file…, or remove it, before recognizing.'
+    )
+    expect(container.innerHTML).not.toContain(GONE)
+  })
+
+  /** Both pages ended needs-language for `langs`; show the summary. */
+  const summaryFor = async (langs: string[]): Promise<void> => {
+    store.recognize(keys, { langs })
+    await settle()
+    const r = port.recognizes().at(-1)!
+    for (const index of [0, 1])
+      port.emit({
+        result: {
+          jobId: r.jobId,
+          src: r.src,
+          index,
+          page: { status: 'needs-language', renderDpi: null, raster: null, recognition: null }
+        }
+      })
+    port.emit({ jobDone: { jobId: r.jobId, done: 2, failed: 0, cancelled: false } })
+    await settle()
+    await render(createElement(OcrSummaryPopover, { anchor: null, docId: 'd1', onClose: vi.fn() }))
+  }
+  const row = (): string | null | undefined =>
+    document.querySelector('.ocr-summary-text')?.textContent
+  const downloads = (): HTMLButtonElement[] =>
+    [...document.querySelectorAll<HTMLButtonElement>('button')].filter(
+      (b) => b.textContent === 'Download'
+    )
+
+  it('the summary offers no Download for it', async () => {
+    await summaryFor(['eng', GONE])
+    expect(row()).toBe(
+      'Needs a language file you added (no longer available). Add it again with Install from file… in Recognize Text.'
+    )
+    expect(downloads()).toEqual([])
+  })
+
+  it('nor when main still lists it, as anything but installed', async () => {
+    api.items = [...api.items, { ...own('qac_cdef', 'Old'), state: 'available' }]
+    await packs.refresh()
+    await summaryFor(['eng', 'qac_cdef'])
+    expect(row()).toContain('“Old” (not verified)')
+    expect(downloads()).toEqual([])
+  })
+
+  it('a catalogue language listed after it can still be downloaded; the pages wait for the rest', async () => {
+    await summaryFor([GONE, 'rus'])
+    expect(row()).toBe(
+      'Needs Russian language data, and a language file you added (no longer available). Add it again with Install from file… in Recognize Text.'
+    )
+    const before = port.recognizes().length
+    await act(async () => {
+      downloads()[0].click()
+      await settle()
+    })
+    expect(document.querySelector('.ocr-lang-prompt-text')?.textContent).toContain('Russian')
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('.ocr-lang-prompt .primary')!.click()
+      await settle()
+    })
+    await act(async () => {
+      api.finish('rus', { ok: true, code: 'rus' })
+      await settle()
+    })
+    // The file is still missing: recognising again now could only fail the same way.
+    expect(port.recognizes()).toHaveLength(before)
+    expect(row()).not.toContain('Russian')
+    expect(downloads()).toEqual([])
   })
 })
 

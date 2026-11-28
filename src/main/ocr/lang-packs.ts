@@ -14,15 +14,19 @@
 //   a catalogue entry (both hashes compiled in) is installed as that language, in the form that
 //   matched: the hash rule, unchanged.
 // - Any other file (D6 follow-up, now that the engine is the patched upstream 5.5.5 build): the
-//   user's own language file. Main gunzips it (bounded: under 100 MB raw too), refuses one with no
-//   Tesseract table of contents, no LSTM model or an embedded lang.config (tessdata-header.ts),
-//   stages the raw bytes as a `.part` in userData/ocr/tessdata-user/ (never next to the catalogue
-//   files) and answers `needs-confirmation` with an opaque token; nothing reaches the engine yet.
+//   user's own language file. Main gunzips it (once, off the main thread, bounded: under 100 MB raw
+//   too), refuses one with no Tesseract table of contents or no LSTM model, cuts out an embedded
+//   lang.config (it could set any engine parameter; tessdata-header.ts), stages the remaining raw
+//   bytes as a `.part` in userData/ocr/tessdata-user/ (never next to the catalogue files) and
+//   answers `needs-confirmation` with an opaque token; nothing reaches the engine yet.
 //   Only when the renderer confirms (the user read "PDFx can't verify this file") does a throwaway
 //   "pdfx-ocr-validate" utility process try it (lang-validate.ts: Init + one Recognize + the hOCR
 //   parser, no stderr); a pass renames it to `<code>.traineddata` with a `<code>.json` sidecar (size,
 //   SHA-256, sanitised label). The code is a USER_LANG_RE code minted from the SHA-256 (the same
-//   file gets the same code). A declined, expired (5 min) or failed one is deleted.
+//   file gets the same code). A declined, expired (5 min) or failed one is deleted; a trial that
+//   could not judge the file (no engine, out of memory, a timeout) is `untested`, not
+//   `invalid-file`. At startup a file is used only if it matches its sidecar AND still passes the
+//   table-of-contents check, so nothing dropped into that folder gets a lang.config past it.
 // - Admin-provisioned resources/ocr/tessdata/<code>.traineddata[.gz]: the catalogue hash rule only,
 //   checked at startup; a file that does not match is ignored (admins cannot provision user files).
 // - The utility process gets only `paths()` and `userRecords()` from here (main → init /
@@ -42,7 +46,8 @@ import {
   type FileHandle
 } from 'node:fs/promises'
 import { basename, extname, join } from 'node:path'
-import { gunzipSync } from 'node:zlib'
+import { promisify } from 'node:util'
+import { gunzip } from 'node:zlib'
 
 import {
   INSTALL_MAX_BYTES,
@@ -56,7 +61,7 @@ import {
   type LangScript
 } from '../../shared/ocr/lang-packs'
 import { isUserLang, type UserLangRecord } from '../../shared/ocr/protocol'
-import { checkUntrustedTraineddata } from '../../shared/ocr/tessdata-header'
+import { checkUntrustedTraineddata, stripLangConfig } from '../../shared/ocr/tessdata-header'
 import {
   ENGINE_DATA,
   LANG_CATALOGUE,
@@ -96,6 +101,19 @@ interface Staged {
 }
 
 const SIDECAR_MAX_BYTES = 4096
+
+/**
+ * Trial outcomes that are not a verdict on the file: the engine (or its process) could not start,
+ * or the trial ran out of memory or time (the computer's doing, or a damaged file's: the renderer's
+ * copy says both). Everything else is the file's own.
+ */
+const UNTESTED_REASONS: ReadonlySet<string> = new Set([
+  'engine',
+  'engine-unavailable',
+  'bad-request',
+  'oom',
+  'timeout'
+])
 
 /** What `net.fetch` / global `fetch` resolve with, as far as a download needs it. */
 export interface FetchResponseLike {
@@ -257,8 +275,9 @@ export class LangPacks {
 
   /**
    * The user's own files: stale `.part`s go; each `<code>.json` sidecar whose `<code>.traineddata`
-   * still has exactly the recorded size and SHA-256 is installed. Anything else is ignored (never
-   * deleted: the user may have put it there).
+   * still has exactly the recorded size and SHA-256, and still passes the table-of-contents check
+   * (no lang.config, an LSTM model), is installed. Anything else is ignored (never deleted: the
+   * user may have put it there).
    */
   private async scanUsers(): Promise<number> {
     const dir = this.o.userDir
@@ -282,7 +301,11 @@ export class LangPacks {
       try {
         const s = await stat(path)
         if (!s.isFile() || s.size !== rec.bytes) continue
-        if (sha256(new Uint8Array(await readFile(path))) !== rec.sha256) continue
+        const bytes = new Uint8Array(await readFile(path))
+        if (sha256(bytes) !== rec.sha256) continue
+        // The sidecar only says the file is the one it names: a pair PDFx did not write could still
+        // carry a lang.config, so the rule for new files holds here too.
+        if (checkUntrustedTraineddata(bytes) !== null) continue
       } catch {
         continue
       }
@@ -608,7 +631,7 @@ export class LangPacks {
   /**
    * Which catalogue language a file is, by its bytes or (for gzip) its gunzipped bytes, or null.
    * Bounded: files of INSTALL_MAX_BYTES or more are not read, and gunzipping stops past the
-   * largest raw size the catalogue knows.
+   * largest raw size PDFx knows.
    */
   async matchFile(
     path: string
@@ -616,9 +639,20 @@ export class LangPacks {
     const s = await stat(path)
     if (!s.isFile() || s.size >= INSTALL_MAX_BYTES) return null
     const bytes = new Uint8Array(await readFile(path))
-    return this.matchBytes(bytes)
+    const direct = this.matchBytes(bytes)
+    if (direct || !isGzipBytes(bytes)) return direct
+    // A re-compressed copy of a catalogue file: its gunzipped bytes may still match.
+    const unzipped = await gunzipBounded(bytes, this.maxKnownRaw())
+    return 'raw' in unzipped ? this.matchBytes(unzipped.raw) : null
   }
 
+  /** The largest raw file PDFx has a hash for (at least 1: zlib takes no smaller cap). */
+  private maxKnownRaw(): number {
+    const known = [...this.catalogue.values(), ...Object.values(this.o.bundled ?? ENGINE_DATA)]
+    return Math.max(1, ...known.map((l) => l.rawBytes))
+  }
+
+  /** The catalogue entry these exact bytes are (as they are: nothing is gunzipped here). */
   private matchBytes(
     bytes: Uint8Array
   ): { code: string; form: 'gz' | 'raw'; bytes: Uint8Array } | null {
@@ -628,20 +662,6 @@ export class LangPacks {
         return { code: l.code, form: 'gz', bytes }
       if (bytes.byteLength === l.rawBytes && h === l.sha256Raw)
         return { code: l.code, form: 'raw', bytes }
-    }
-    if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-      // A re-compressed copy of a catalogue file: its gunzipped bytes may still match.
-      const maxRaw = Math.max(0, ...[...this.catalogue.values()].map((l) => l.rawBytes))
-      let raw: Uint8Array
-      try {
-        raw = new Uint8Array(gunzipSync(bytes, { maxOutputLength: maxRaw + 1 }))
-      } catch {
-        return null
-      }
-      const hr = sha256(raw)
-      for (const l of this.catalogue.values())
-        if (raw.byteLength === l.rawBytes && hr === l.sha256Raw)
-          return { code: l.code, form: 'raw', bytes: raw }
     }
     return null
   }
@@ -667,10 +687,32 @@ export class LangPacks {
     } catch {
       return { ok: false, error: 'unreadable' }
     }
-    const bundled = this.matchBundled(bytes)
+    let raw = bytes
+    let bundled = this.matchBundled(bytes)
+    let m = bundled ? null : this.matchBytes(bytes)
+    if (!bundled && !m && isGzipBytes(bytes)) {
+      // Gunzipped once for every check below, off the main thread. Bounded: a "zip bomb" stops at
+      // the cap instead of filling memory (the largest size PDFx knows, when nothing else would
+      // be taken anyway).
+      const cap = this.takesUserFiles() ? INSTALL_MAX_BYTES - 1 : this.maxKnownRaw()
+      const unzipped = await gunzipBounded(bytes, cap)
+      if ('error' in unzipped)
+        return { ok: false, error: this.takesUserFiles() ? unzipped.error : 'unknown-file' }
+      raw = unzipped.raw
+      // A re-compressed copy of a bundled or catalogue file.
+      bundled = this.matchBundled(raw)
+      m = bundled ? null : this.matchBytes(raw)
+    }
     if (bundled) return { ok: false, error: 'bundled', code: bundled }
-    const m = this.matchBytes(bytes)
-    if (!m) return this.stageUntrusted(path, bytes)
+    if (!m) return this.stageUntrusted(path, raw)
+    return this.installMatch(m)
+  }
+
+  private async installMatch(m: {
+    code: string
+    form: 'gz' | 'raw'
+    bytes: Uint8Array
+  }): Promise<LangInstallResult> {
     // One writer per language: wait for another install of it, then take over from a download of
     // it (stopped, its file closed and deleted before this one writes).
     for (let prev = this.installing.get(m.code); prev; prev = this.installing.get(m.code))
@@ -726,28 +768,15 @@ export class LangPacks {
     return { ok: true, code: m.code }
   }
 
-  /** Is this one of the bundled languages' files (gz, raw, or re-compressed)? Its code, or null. */
+  /** Are these exact bytes one of the bundled languages' files (gz or raw)? Its code, or null. */
   private matchBundled(bytes: Uint8Array): string | null {
-    const bundled = Object.entries(this.o.bundled ?? ENGINE_DATA)
-    if (bundled.length === 0) return null
     const h = sha256(bytes)
-    for (const [code, d] of bundled)
+    for (const [code, d] of Object.entries(this.o.bundled ?? ENGINE_DATA))
       if (
         (bytes.byteLength === d.bytes && h === d.sha256) ||
         (bytes.byteLength === d.rawBytes && h === d.rawSha256)
       )
         return code
-    if (!isGzipBytes(bytes)) return null
-    const maxRaw = Math.max(0, ...bundled.map(([, d]) => d.rawBytes))
-    let raw: Uint8Array
-    try {
-      raw = new Uint8Array(gunzipSync(bytes, { maxOutputLength: maxRaw + 1 }))
-    } catch {
-      return null
-    }
-    const hr = sha256(raw)
-    for (const [code, d] of bundled)
-      if (raw.byteLength === d.rawBytes && hr === d.rawSha256) return code
     return null
   }
 
@@ -761,31 +790,26 @@ export class LangPacks {
     return run
   }
 
+  /** Whether files the catalogue does not know are offered at all (else: `unknown-file`). */
+  private takesUserFiles(): boolean {
+    return !!this.o.userDir && !!this.o.validate
+  }
+
   /**
-   * A file PDFx does not know: gunzip (bounded), check its table of contents, stage the raw bytes
-   * and ask the renderer to confirm. Nothing reaches the engine before that.
+   * A file PDFx does not know (already gunzipped): check its table of contents, cut out its
+   * lang.config, stage the rest and ask the renderer to confirm. Nothing reaches the engine before
+   * that.
    */
   private stageUntrusted(path: string, bytes: Uint8Array): Promise<LangInstallResult> {
     const dir = this.o.userDir
     if (!dir || !this.o.validate) return Promise.resolve({ ok: false, error: 'unknown-file' })
     return this.serial(async (): Promise<LangInstallResult> => {
-      let raw = bytes
-      if (isGzipBytes(bytes)) {
-        try {
-          // Bounded: a "zip bomb" stops at the cap instead of filling memory.
-          raw = new Uint8Array(gunzipSync(bytes, { maxOutputLength: INSTALL_MAX_BYTES }))
-        } catch (e) {
-          const code = (e as { code?: unknown }).code
-          return {
-            ok: false,
-            error: code === 'ERR_BUFFER_TOO_LARGE' ? 'too-large' : 'invalid-file'
-          }
-        }
-        if (raw.byteLength >= INSTALL_MAX_BYTES) return { ok: false, error: 'too-large' }
-      }
-      const problem = checkUntrustedTraineddata(raw)
-      if (problem === 'has-config') return { ok: false, error: 'has-config' }
-      if (problem) return { ok: false, error: 'invalid-file' }
+      // Its own engine settings never reach the engine: cut out before anything is staged, so the
+      // hash, the code, the trial and the installed file are all of the stripped bytes.
+      const s = stripLangConfig(bytes)
+      if ('problem' in s || checkUntrustedTraineddata(s.bytes) !== null)
+        return { ok: false, error: 'invalid-file' }
+      const raw = s.bytes
       const sha = sha256(raw)
       const code = this.codeFor(sha)
       // The same file again: already installed under its code.
@@ -817,7 +841,8 @@ export class LangPacks {
         error: 'needs-confirmation',
         token,
         fileName: label,
-        bytes: raw.byteLength
+        bytes: raw.byteLength,
+        settingsIgnored: s.stripped
       }
     })
   }
@@ -869,7 +894,10 @@ export class LangPacks {
       if (!verdict.ok) {
         await rm(s.part, { force: true }).catch(() => {})
         this.o.log?.(`ocr: an unverified language file failed its trial (${verdict.reason})`)
-        return { ok: false, error: 'invalid-file' }
+        return {
+          ok: false,
+          error: UNTESTED_REASONS.has(verdict.reason) ? 'untested' : 'invalid-file'
+        }
       }
       const final = join(dir, `${s.code}.traineddata`)
       const sidecar: UserSidecar = {
@@ -919,3 +947,20 @@ export class LangPacks {
 }
 
 const isGzipBytes = (b: Uint8Array): boolean => b.length >= 2 && b[0] === 0x1f && b[1] === 0x8b
+
+const gunzipAsync = promisify(gunzip)
+
+/** Gunzip to at most `max` bytes, off the main thread; zlib stops once it would pass that. */
+async function gunzipBounded(
+  bytes: Uint8Array,
+  max: number
+): Promise<{ raw: Uint8Array } | { error: 'too-large' | 'invalid-file' }> {
+  try {
+    const b = await gunzipAsync(bytes, { maxOutputLength: max })
+    // A plain Uint8Array over the same memory: no second copy of a file this large.
+    return { raw: new Uint8Array(b.buffer, b.byteOffset, b.byteLength) }
+  } catch (e) {
+    const code = (e as { code?: unknown }).code
+    return { error: code === 'ERR_BUFFER_TOO_LARGE' ? 'too-large' : 'invalid-file' }
+  }
+}

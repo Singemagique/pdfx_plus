@@ -11,7 +11,7 @@ import {
   type LangInstallResult,
   type LangPackInfo
 } from '../../../shared/ocr/lang-packs'
-import { OCR_LIMITS } from '../../../shared/ocr/protocol'
+import { isUserLang, OCR_LIMITS } from '../../../shared/ocr/protocol'
 import { BUNDLED_LANGUAGES } from '../../../shared/settings'
 import { makePageKey } from '../edit/model'
 import type { DocEntry } from '../types'
@@ -426,16 +426,29 @@ export function registerLangNames(
 const names = (code: string): [string, string] | undefined =>
   Object.hasOwn(NATIVE, code) ? NATIVE[code] : CATALOGUE_NAMES.get(code)
 
+/**
+ * A chip's label. One of the user's own files shows its label (its "Not verified" badge is a
+ * separate element beside it); one that is gone has no label left, and its internal code
+ * ("qeb_znzd") means nothing to anyone.
+ */
 export function langLabel(code: string): string {
   const n = names(code)
-  if (!n) return code
+  if (!n) return isUserLang(code) ? 'Your language file' : code
   return n[0] === n[1] ? n[0] : `${n[0]} — ${n[1]}`
 }
 
-/** The English name ("Russian"), for sentences; the code when PDFx does not know it. */
+/**
+ * The English name ("Russian"), for sentences; the code when PDFx does not know it. One of the
+ * user's own files is always marked: its label comes from a file name and can say anything.
+ */
 export function langName(code: string): string {
-  return names(code)?.[1] ?? code
+  const name = names(code)?.[1]
+  if (!isUserLang(code)) return name ?? code
+  return name ? `“${name}” (not verified)` : 'a language file you added'
 }
+
+const joinNames = (list: readonly string[]): string =>
+  list.length === 1 ? list[0] : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}`
 
 /** Tesseract's CJK ceiling, said plainly (§3.2.5 "Quality labels"). */
 export const CJK_NOTE = '(printed text; photos may be less accurate)'
@@ -513,6 +526,13 @@ export const INSTALL_REFUSED = 'This file isn’t one of the language files PDFx
 export const INSTALL_INVALID =
   'PDFx couldn’t use this file. It isn’t a working Tesseract LSTM language file (tessdata_best or tessdata_fast style).'
 
+/**
+ * The trial could not judge the file (D6): the engine did not start, or ran out of memory or time.
+ * Usually the computer's doing; a damaged file can cause the last two, so it says that as well.
+ */
+export const INSTALL_UNTESTED =
+  'PDFx couldn’t finish testing this file, so it wasn’t added: the text-recognition engine couldn’t start, or ran out of memory or time. Restart PDFx and try again. If it keeps happening, the file may be damaged.'
+
 /** The badge beside the user's own files, always its own element (never part of the label). */
 export const NOT_VERIFIED = 'Not verified'
 
@@ -526,6 +546,8 @@ export const UNTRUSTED_COPY = {
     `“${fileName}” isn’t one of the language files PDFx knows, so PDFx can’t check where it came from or what’s in it. Language files are read by the text-recognition engine; a damaged or malicious file could make recognition fail or misbehave. Only use language files from sources you trust.`,
   footnote: (label: string): string =>
     `PDFx tests the file before adding it. It’s listed as “${label}” (not verified).`,
+  settingsIgnored:
+    'This file has its own engine settings (a lang.config). PDFx leaves them out, so results can differ from other apps.',
   cancel: 'Cancel',
   confirm: 'Install anyway',
   testing: 'Testing the file…'
@@ -583,8 +605,7 @@ export function installErrorCopy(
   if (r.error === 'bundled')
     return `${langName(r.code)} is already included in PDFx; there’s nothing to install.`
   if (r.error === 'invalid-file') return INSTALL_INVALID
-  if (r.error === 'has-config')
-    return 'PDFx can’t use this file: it carries its own engine settings (a lang.config), which PDFx accepts only in the language files it knows.'
+  if (r.error === 'untested') return INSTALL_UNTESTED
   if (r.error === 'expired')
     return 'That file wasn’t installed because the confirmation took too long. Choose it again with Install from file…'
   const refused =
@@ -598,17 +619,38 @@ export function installErrorCopy(
 /** The summary row for a page needing languages that aren't installed (§3.8 "Summary popover"). */
 export function needsLanguageCopy(missing: readonly string[]): string {
   if (missing.length === 0) return ISSUE_COPY['needs-language']
-  const list = missing.map(langName)
-  const named = list.length === 1 ? list[0] : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}`
-  return `Needs ${named} language data`
+  const known = missing.filter((c) => !isUserLang(c))
+  const own = missing.filter(isUserLang)
+  const needs = [
+    ...(known.length > 0 ? [`${joinNames(known.map(langName))} language data`] : []),
+    ...(own.length > 0 ? [joinNames(own.map(langName))] : [])
+  ].join(', and ')
+  // The user's own file can't be downloaded: only they have it.
+  return own.length > 0
+    ? `Needs ${needs} (no longer available). ${addAgainCopy(own.length)}.`
+    : `Needs ${needs}`
 }
+
+/** The way back for the user's own files that are gone (PDFx has no download for them). */
+const addAgainCopy = (count: number): string =>
+  `Add ${count === 1 ? 'it' : 'them'} again with Install from file… in Recognize Text`
 
 /** The dialog's warning for chosen languages that are neither bundled nor installed. */
 export function notInstalledCopy(missing: readonly string[]): string {
-  const list = missing.map(langName)
-  const named = list.length === 1 ? list[0] : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}`
-  const which = list.length === 1 ? 'the language' : 'those languages'
-  return `${named} language data isn’t installed yet. Download it, or remove ${which}, before recognizing.`
+  const known = missing.filter((c) => !isUserLang(c))
+  const own = missing.filter(isUserLang)
+  const parts: string[] = []
+  if (known.length > 0)
+    parts.push(
+      `${joinNames(known.map(langName))} language data isn’t installed yet. Download it, or remove ${known.length === 1 ? 'the language' : 'those languages'}, before recognizing.`
+    )
+  if (own.length > 0) {
+    const named = joinNames(own.map(langName))
+    parts.push(
+      `${named[0].toUpperCase()}${named.slice(1)} ${own.length === 1 ? 'is' : 'are'} no longer available. Add ${own.length === 1 ? 'it' : 'them'} again with Install from file…, or remove ${own.length === 1 ? 'it' : 'them'}, before recognizing.`
+    )
+  }
+  return parts.join(' ')
 }
 
 /** The page's languages that are neither bundled nor installed. */

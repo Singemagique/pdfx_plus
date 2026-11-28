@@ -158,7 +158,8 @@ export function createLangPacks(
       try {
         r = await api.installUntrusted(token)
       } catch {
-        r = { ok: false, error: 'invalid-file' }
+        // The call itself failed: nothing was said about the file.
+        r = { ok: false, error: 'untested' }
       }
       if (r.ok) await refresh()
       return r

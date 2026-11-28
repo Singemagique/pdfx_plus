@@ -395,6 +395,10 @@ describe('language packs copy (PR9)', () => {
     expect(needsLanguageCopy(['rus'])).toBe('Needs Russian language data')
     expect(needsLanguageCopy(['rus', 'jpn'])).toBe('Needs Russian and Japanese language data')
     expect(needsLanguageCopy([])).toBe(ISSUE_COPY['needs-language'])
+    // The user's own files: never the internal code, never a download.
+    expect(needsLanguageCopy(['qab_zzzz', 'rus'])).toBe(
+      'Needs Russian language data, and a language file you added (no longer available). Add it again with Install from file… in Recognize Text.'
+    )
   })
 
   it('download and install outcomes never echo a path or a server message', () => {

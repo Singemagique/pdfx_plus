@@ -100,8 +100,11 @@ export type LangInstallError =
   | 'unknown-file'
   /** The engine's trial refused the file: not a working Tesseract LSTM language file. */
   | 'invalid-file'
-  /** It carries its own engine settings (an embedded lang.config): refused when unverified. */
-  | 'has-config'
+  /**
+   * The trial could not judge the file: PDFx's engine did not start, or it ran out of memory or
+   * time. Not a verdict on the file; nothing was installed.
+   */
+  | 'untested'
   /** The confirmation came after the staged copy expired (5 minutes) or was discarded. */
   | 'expired'
   | 'unreadable'
@@ -114,9 +117,17 @@ export type LangInstallResult =
   | { ok: false; error: 'bundled'; code: string }
   /**
    * Not a file PDFx knows: ask the user (the "can't verify" confirmation), then answer with
-   * `installUntrusted(token)` or `discardUntrusted(token)`. `fileName` is sanitised for display.
+   * `installUntrusted(token)` or `discardUntrusted(token)`. `fileName` is sanitised for display;
+   * `settingsIgnored`: the file carried its own engine settings (a lang.config), which main cut out.
    */
-  | { ok: false; error: 'needs-confirmation'; token: string; fileName: string; bytes: number }
+  | {
+      ok: false
+      error: 'needs-confirmation'
+      token: string
+      fileName: string
+      bytes: number
+      settingsIgnored: boolean
+    }
   /** The user closed the file dialog. */
   | { ok: false; error: 'cancelled' }
 

@@ -14,6 +14,7 @@ import {
   type LangDownloadError,
   type LangPackInfo
 } from '../../../../shared/ocr/lang-packs'
+import { isUserLang } from '../../../../shared/ocr/protocol'
 import { useLangPacks } from '../../ocr/OcrContext'
 import {
   MANUAL_ROUTE_ERRORS,
@@ -138,11 +139,14 @@ export function LangDownloadPrompt({
     setNote(null)
     const r = await langs.installFromFile()
     if (r.ok && r.code === info.code) installed(info.code)
-    else if (r.ok)
+    else if (r.ok) {
+      const what = isUserLang(r.code)
+        ? `your own language file ${langName(r.code)}`
+        : `${langName(r.code)} language data`
       setNote(
-        `That file is ${langName(r.code)} language data; it’s installed. ${info.name} needs ${langFileName(info.code)}.`
+        `That file is ${what}; it’s installed. ${info.name} needs ${langFileName(info.code)}.`
       )
-    else if (r.error === 'needs-confirmation') {
+    } else if (r.error === 'needs-confirmation') {
       // Not the catalogue's file for this language: PDFx does not install an unverified file from
       // here (its "can't verify" confirmation lives in the language list's Install from file…).
       langs.discardUntrusted(r.token)
