@@ -45,7 +45,9 @@ permissions don't allow is refused with a message that names the document: chang
 (annotations, crop, redaction) needs the "changes" permission, and copying pages into a new PDF
 needs "assemble pages" or "changes". Such a document can't be signed yet, and a .pdfx can't mix it
 with documents that are restricted differently (save it on its own, or export as PDF or ZIP).
-Text recognition skips protected PDFs. PDFs that need a password to open are not supported yet.
+Text recognition works on a protected PDF when its permissions allow changes and copying text;
+otherwise its pages say that they can't be recognized. PDFs that need a password to open are not
+supported yet.
 
 See [SPEC.md](SPEC.md) for the format. It is short: the entire trick is one embedded JSON manifest.
 

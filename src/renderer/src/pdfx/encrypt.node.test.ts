@@ -3,7 +3,7 @@
 // PDFium), by reading the permissions back from both, and by decrypting /Perms by hand. Outputs
 // are never compared byte for byte: key, IVs and /ID are random on every run.
 
-import { beforeAll, describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { createDecipheriv } from 'node:crypto'
 import { PDFDict, PDFDocument, PDFHexString, PDFName, PDFString, StandardFonts, degrees } from 'pdf-lib' // prettier-ignore
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
@@ -16,6 +16,9 @@ import { readManifest } from './format'
 import { ALL_RIGHTS, RIGHT, unlockOwnerProtected } from './protection'
 import { loadTestPdfium, type TextPdfium } from '../test-utils/pdfium'
 import { hash2B, holdsText } from '../../../shared/test-utils/standard-security'
+
+// Algorithm 2.B rounds on every output: the default 5 s is tight under the parallel suite.
+vi.setConfig({ testTimeout: 60_000 })
 
 let pdfium: TextPdfium
 beforeAll(async () => {

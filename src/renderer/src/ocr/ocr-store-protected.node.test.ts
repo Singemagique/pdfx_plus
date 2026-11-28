@@ -3,7 +3,8 @@
 // permissions do not allow adding searchable text, those bytes must never reach the OCR process.
 // The store guards that itself (`locked`): no Stage 0, no `open` whatever asks (a request, a
 // Replace, automatic recognition after Find found a scan, the dialog's prepare), and every page is
-// answered `protected` locally. Each case below asserts zero `open` posts.
+// answered `protected` locally. Each case below asserts zero `open` posts. One whose permissions
+// allow changes and copying text (`ocrPermitted`) is recognised like any other source.
 
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -20,8 +21,15 @@ import {
   nativeText,
   pageOf,
   settle,
-  source
+  source,
+  triaged
 } from './test-utils/fake-ocr'
+
+/** Answer the last triage request with `cls` for every page it asked about. */
+function answerTriage(port: FakeOcrPort, cls: Parameters<typeof triaged>[1]): void {
+  const t = port.of('triage').at(-1) as { src: string; pages?: number[] }
+  port.emit({ triaged: { src: t.src, pages: (t.pages ?? []).map((i) => triaged(i, cls)), done: true } }) // prettier-ignore
+}
 
 const keyOf = (s: PdfSource, i: number): string => makePageKey(s.id, i)
 
@@ -40,23 +48,29 @@ function rig(settings: Partial<Settings> = {}, texts = new Map()) {
   return { store, port, text }
 }
 
-const protection = (rights: number): SourceProtection => ({
+const protection = (rights: number, readable = true): SourceProtection => ({
   revision: 6,
   rawP: -3904 | rights,
   rights,
-  readable: true
+  readable
 })
 
 /** A scanned (no native text) protected source of `n` pages. */
-function protectedScan(id: string, n: number, texts: Map<string, unknown>, rights: number) {
+function protectedScan(
+  id: string,
+  n: number,
+  texts: Map<string, unknown>,
+  rights: number,
+  readable = true
+) {
   const s = source(id)
-  s.protection = protection(rights)
+  s.protection = protection(rights, readable)
   for (let i = 0; i < n; i++) texts.set(keyOf(s, i), nativeText(0))
   return s
 }
 
-/** Under the 1.1.4-parity rule every protected source is locked, whatever it grants. */
-const GRANTS = [0, RIGHT.modify | RIGHT.extract, 0xf3c]
+/** Grants that do not allow adding searchable text: "modify" or "extract" (or both) missing. */
+const GRANTS = [0, RIGHT.modify, RIGHT.extract | RIGHT.assemble, RIGHT.print | RIGHT.annotate]
 
 describe('a protected source the store may not send', () => {
   it.each(GRANTS)('rights %i: no Stage 0, no connect, no open, on its own', async (rights) => {
@@ -90,7 +104,7 @@ describe('a protected source the store may not send', () => {
 
   it('Replace posts nothing either', async () => {
     const texts = new Map()
-    const s = protectedScan('p', 1, texts, RIGHT.modify | RIGHT.extract)
+    const s = protectedScan('p', 1, texts, RIGHT.modify)
     const { store, port } = rig({}, texts)
     store.reconcile([doc('d', [pageOf(s, 0)])])
     store.replace([keyOf(s, 0)], ['eng'])
@@ -101,7 +115,7 @@ describe('a protected source the store may not send', () => {
 
   it('automatic recognition after Find found an empty page posts nothing', async () => {
     const texts = new Map()
-    const s = protectedScan('p', 2, texts, 0xf3c)
+    const s = protectedScan('p', 2, texts, RIGHT.extract)
     const { store, port, text } = rig({ 'ocr.autoRecognizeOpened': true }, texts)
     store.reconcile([doc('d', [pageOf(s, 0), pageOf(s, 1)])])
     await settle()
@@ -138,4 +152,36 @@ describe('a protected source the store may not send', () => {
     expect(opens).toHaveLength(1)
     expect(new Uint8Array(opens[0].bytes)).toEqual(plain.bytes)
   })
+
+  it('one PDFx could not decrypt says so, not its permissions', async () => {
+    const texts = new Map()
+    const s = protectedScan('p', 1, texts, 0xf3c, false)
+    const { store, port } = rig({}, texts)
+    store.reconcile([doc('d', [pageOf(s, 0)])])
+    store.recognize([keyOf(s, 0)])
+    await settle()
+    expect(port.of('open')).toEqual([])
+    expect(store.getPageState(keyOf(s, 0))).toMatchObject({ skip: 'protected', unreadable: true })
+  })
+})
+
+describe('a protected source whose permissions allow changes and copying text', () => {
+  it.each([RIGHT.modify | RIGHT.extract, 0xf3c])(
+    'rights %i: Stage 0, triage and recognition like any source, on its decrypted bytes',
+    async (rights) => {
+      const texts = new Map()
+      const s = protectedScan('p', 2, texts, rights)
+      const { store, port } = rig({}, texts)
+      store.reconcile([doc('d', [pageOf(s, 0), pageOf(s, 1)])])
+      await settle()
+      // Stage 0 found the scan: the source's bytes (the plaintext, source.ts) are sent.
+      expect(port.kinds()).toEqual(['open', 'triage'])
+      expect(new Uint8Array(port.of('open')[0].bytes)).toEqual(s.bytes)
+      answerTriage(port, 'scanned')
+      store.recognize([keyOf(s, 0), keyOf(s, 1)])
+      await settle()
+      expect(port.recognizes()[0].pages.map((p) => p.index)).toEqual([0, 1])
+      expect(store.getPageState(keyOf(s, 0))).toMatchObject({ pageClass: 'scanned' })
+    }
+  )
 })

@@ -133,6 +133,11 @@ export interface OcrPageState {
   reason?: PageReason
   /** Why the page was not recognised (D5 copy etc.), when it was skipped by the store. */
   skip?: 'protected' | 'has-text' | 'ours' | 'blank'
+  /**
+   * With `skip: 'protected'`: the source is protected and PDFx could not decrypt it at all, so the
+   * summary says that rather than naming its permissions.
+   */
+  unreadable?: true
   /** The page looks sideways: the extra clockwise turn it needs (§3.4.5). */
   rotateBy?: 90 | 180 | 270
   /**
@@ -253,6 +258,8 @@ interface SourceOcr {
    * never opens, every page gets a local `protected` verdict (`rec`), and dispatch skips it.
    */
   locked: boolean
+  /** A protected source PDFx could not decrypt (its pages' `unreadable`). */
+  unreadable: boolean
 }
 
 interface LivePage {
@@ -667,6 +674,7 @@ export function createOcrStore(opts: OcrStoreOptions): OcrStore {
       if (left) state.rotateBy = left
     }
     if (r.skip) state.skip = r.skip
+    if (r.skip === 'protected' && live.get(src)?.so.unreadable) state.unreadable = true
     if (r.last?.langs && state.status === 'needs-language') state.langs = r.last.langs
     return state
   }
@@ -677,6 +685,7 @@ export function createOcrStore(opts: OcrStoreOptions): OcrStore {
       a.status === b.status &&
       a.reason === b.reason &&
       a.skip === b.skip &&
+      a.unreadable === b.unreadable &&
       a.rotateBy === b.rotateBy &&
       a.hasText === b.hasText &&
       a.meanConfCal === b.meanConfCal &&
@@ -741,7 +750,8 @@ export function createOcrStore(opts: OcrStoreOptions): OcrStore {
             autoDone: false,
             autoDropped: new Set(),
             triageCrashes: 0,
-            locked
+            locked,
+            unreadable: p.source.protection?.readable === false
           }
           sources.set(bytes, so)
         }

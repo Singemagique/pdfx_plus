@@ -436,9 +436,13 @@ describe('the export gate', () => {
     expect(isUnrestricted(prot(RIGHT.modify))).toBe(false)
     expect(canModify(prot(RIGHT.modify))).toBe(true)
     expect(canModify(prot(RIGHT.modify, false))).toBe(false)
-    // OCR parity with 1.1.4: every protected source stays `protected` (no plaintext is sent).
+    // OCR: only a decrypted source whose permissions allow changes AND copying text.
     expect(ocrPermitted(undefined)).toBe(true)
-    expect(ocrPermitted(prot(ALL_RIGHTS))).toBe(false)
+    expect(ocrPermitted(prot(ALL_RIGHTS))).toBe(true)
+    expect(ocrPermitted(prot(RIGHT.modify | RIGHT.extract))).toBe(true)
+    expect(ocrPermitted(prot(RIGHT.modify))).toBe(false)
+    expect(ocrPermitted(prot(RIGHT.extract | RIGHT.assemble))).toBe(false)
+    expect(ocrPermitted(prot(ALL_RIGHTS, false))).toBe(false)
   })
 
   it('every kind lets an unprotected collection through', () => {

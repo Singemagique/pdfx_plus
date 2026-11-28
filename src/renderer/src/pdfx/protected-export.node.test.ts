@@ -34,6 +34,7 @@ import {
   REVISIONS,
   cipherWindowsFound,
   encryptedDoc,
+  holdsText,
   type EncryptedFixture,
   type Revision
 } from '../../../shared/test-utils/standard-security'
@@ -41,6 +42,10 @@ import {
 vi.mock('pdfjs-dist', async () => await import('pdfjs-dist/legacy/build/pdf.mjs'))
 vi.mock('./pdfjs-assets', () => ({ rendererPdfjsAssetOptions: () => ({ verbosity: 0 }) }))
 vi.mock('./unlock-client', () => ({ unlockInWorker: vi.fn() }))
+
+// Every R6 output costs a few Algorithm 2.B rounds, and the matrices build many: the default 5 s
+// is too tight when the whole suite runs in parallel.
+vi.setConfig({ testTimeout: 60_000 })
 
 let pdfium: ProbePdfium
 
@@ -416,6 +421,60 @@ describe('redaction of a permitted encrypted source (the leak oracle)', () => {
       expect(await rawLeaks(dec.bytes, secret)).toEqual([])
       expect(await extractorLeaks(pdfium, dec.bytes, secret)).toEqual([])
       expect((await pdfjsTexts(out))[1]).toBe(f.text[1])
+      await source.pdf.destroy()
+    }
+  )
+})
+
+describe('redaction and a recognized-text layer on a protected source (the leak oracle)', () => {
+  it.each([3, 6] as Revision[])(
+    'R%i granting changes and copying text: nothing under the box survives',
+    async (R) => {
+      const grant = RIGHT.modify | RIGHT.extract
+      const f = encryptedDoc(R, { P: P_NONE | grant })
+      const { source } = await loadSource(f.bytes)
+      const doc = docOf('Doc', source)
+      const key = makePageKey(source.id, 0)
+      const red: Overlay = {
+        id: 'r',
+        pageKey: key,
+        z: 0,
+        createdAt: 0,
+        geom: { x: 60, y: 690, w: 400, h: 40, rotation: 0, opacity: 1 },
+        type: 'redaction',
+        fill: { r: 0, g: 0, b: 0 }
+      }
+      const edits: EditLayer = { overlays: new Map([[key, [red]]]), attachments: new Map() }
+      // Recognized words: one under the box (with the native line), one well clear of it.
+      const ocr = new Map([
+        [
+          key,
+          pack(
+            handPage(
+              [
+                { y: 700, size: 20, words: [{ t: 'Hiddenword', x: 100, w: 140 }] },
+                { y: 300, size: 20, words: [{ t: 'Keptword', x: 100, w: 120 }] }
+              ],
+              { engineId: 'test/enc', langs: ['eng'] }
+            )
+          )
+        ]
+      ])
+      const redacted = await buildRedactedSources(edits, [doc], { pdfium, report: true })
+      const layer = withOcrLayer(edits, ocr, { include: true, removed: redacted.removed })
+      const out = await buildPdf(applyRedactedBytes(exportPages(doc), redacted), layer)
+      // Restricted: re-encrypted, keeping changes and copying text (and accessibility).
+      expect(pdfiumRead(out)).toMatchObject({ revision: 6, P: permissionWord(grant) })
+      const dec = unlockOwnerProtected(pdfium, out)
+      if (!dec.ok) throw new Error(dec.reason)
+      const secret = { words: [f.text[0], 'Hiddenword'], uniqueCps: [] }
+      // The encrypted file holds no plaintext at all; the oracle proper reads the decrypted one
+      // (on ciphertext its font-table rule would parse noise).
+      for (const w of secret.words) expect(holdsText(out, w)).toBe(false)
+      expect(await rawLeaks(dec.bytes, secret)).toEqual([])
+      expect(await extractorLeaks(pdfium, dec.bytes, secret)).toEqual([])
+      expect((await pdfjsTexts(out))[0]).toContain('Keptword')
+      expect(cipherWindowsFound(out, f.cipher)).toBe(0)
       await source.pdf.destroy()
     }
   )

@@ -441,7 +441,11 @@ export function openNotice(name: string, p: SourceProtection | undefined): strin
 }
 
 /**
- * Whether the OCR store may send the source to recognition. Every protected source stays
- * `protected` for now (1.1.4 parity): its plaintext bytes never leave the renderer.
+ * Whether the OCR store may send the source to recognition (DESIGN.md §3.0 #17). A protected source
+ * is recognised like any other when PDFx could decrypt it and its permissions allow both what the
+ * text layer does to it: "modify" (the layer is added to its pages) and "extract" (the layer makes
+ * its text copyable). Otherwise its (decrypted) bytes never leave the renderer, and its pages are
+ * `protected`.
  */
-export const ocrPermitted = (p: SourceProtection | undefined): boolean => !p
+export const ocrPermitted = (p: SourceProtection | undefined): boolean =>
+  !p || (p.readable && has(p.rights, RIGHT.modify) && has(p.rights, RIGHT.extract))
