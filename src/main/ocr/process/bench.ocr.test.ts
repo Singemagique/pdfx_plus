@@ -408,8 +408,8 @@ describe.runIf(on('sweep') || on('ab'))('tier 2: sweep and the units A/B', () =>
       for (const p of AB_PRESETS) {
         const pr = rows.filter((r) => r.preset === p)
         if (pr.length === 0) continue
-        const of = (k: 'units' | 'whole'): Record<string, unknown> => {
-          const s = pr.map((r) => r[k])
+        const of = (from: typeof rows, k: 'units' | 'whole'): Record<string, unknown> => {
+          const s = from.map((r) => r[k])
           const m = (f: (x: Side) => number | null): number | null =>
             round(mean(s.map(f).filter((v): v is number => v !== null)), 5)
           const samples = s.flatMap((x) => x.samples)
@@ -442,10 +442,22 @@ describe.runIf(on('sweep') || on('ab'))('tier 2: sweep and the units A/B', () =>
           pages: pr.length,
           pagesSplit: split.length,
           unitsPerPass: [...new Set(split.flatMap((r) => r.units.units))].sort((a, b) => a - b),
-          units: of('units'),
-          whole: of('whole'),
-          // Pages whose adaptive decision differs between the two reads.
-          adaptiveFlips: pr.filter((r) => r.units.adaptiveRan !== r.whole.adaptiveRan).length
+          // Every page, unsplit ones included (they read identically, so they dilute a delta).
+          units: of(pr, 'units'),
+          whole: of(pr, 'whole'),
+          // Only the pages that split, the same pages on both sides: the real A/B, and the ECE.
+          splitOnly: split.length ? { units: of(split, 'units'), whole: of(split, 'whole') } : null,
+          splitByFont: Object.fromEntries(
+            AB_FONTS.map((f) => [
+              f,
+              `${split.filter((r) => r.font === f).length}/${pr.filter((r) => r.font === f).length}`
+            ])
+          ),
+          // Pages where only one of the two reads RAN the adaptive pass, and pages where they KEPT
+          // different passes: keepAdaptive compares two close scores, which splitting can tip
+          // [measured: 4 of 35 split noisy pages; Times seed 15 fell from recall 0.995 to 0.966].
+          adaptiveFlips: pr.filter((r) => r.units.adaptiveRan !== r.whole.adaptiveRan).length,
+          keptFlips: pr.filter((r) => r.units.kept !== r.whole.kept).length
         }
       }
       write('ab', {
@@ -454,7 +466,13 @@ describe.runIf(on('sweep') || on('ab'))('tier 2: sweep and the units A/B', () =>
         fonts: AB_FONTS,
         pages: rows.length,
         ms: Math.round(performance.now() - t0),
-        presets
+        presets,
+        // Per page, numbers only (no words): so a result can be sliced again without a rerun.
+        rows: rows.map(({ units, whole, ...job }) => {
+          const { samples: _u, ...u } = units
+          const { samples: _w, ...w } = whole
+          return { ...job, units: u, whole: w }
+        })
       })
       expect(rows.length).toBeGreaterThan(0)
     },
@@ -656,12 +674,13 @@ describe.runIf(on('timing') || on('units-memory'))('tier 2: through the coordina
         cpus: sys.cpus,
         recognizeThreads: threadsApp
       }
-      for (const key of [
+      // PDFX_OCR_BENCH_TIMING_ROWS times other rows (reported; the gates need the defaults).
+      for (const key of list(process.env.PDFX_OCR_BENCH_TIMING_ROWS, [
         'smallprint6pt-letter',
         'letter10pt',
         'smallprint6pt',
         'smallprint6pt-letter:no-units'
-      ]) {
+      ])) {
         const [preset, mode] = key.split(':')
         const r = await synthesize({ preset, seed: 1 }, deps)
         // A fresh coordinator per row: its first job is the cold one (threads, engines).
@@ -708,7 +727,7 @@ describe.runIf(on('timing') || on('units-memory'))('tier 2: through the coordina
       write(`timing-${process.platform}`, out)
       const median = (preset: string, n: string): number =>
         (out[preset] as Record<string, { median: number }>)[n].median
-      if (process.platform === 'win32') {
+      if (process.platform === 'win32' && !process.env.PDFX_OCR_BENCH_TIMING_ROWS) {
         for (const n of ['n1', 'n2'])
           expect.soft(median('letter10pt', n), `letter10pt ${n}`).toBeLessThanOrEqual(TIME_GATE_MS)
         // The R4 row binds a single page (n = 1); n = 2 is reported.

@@ -18,6 +18,11 @@
 //   equations, and also rules, pictures and noise blocks. This is a deliberate limit: a dense page
 //   with a horizontal rule or a picture (a letterhead, an invoice) gets no speed-up. A text crop
 //   that contains part of a rule would be read by PSM 6 without PSM 3's line removal;
+//   The limit is wider than real rules: on blurred or tilted serif print Tesseract reports FALSE
+//   horizontal rules inside the text (joined serifs, ~350-600 px long), so those pages are read
+//   whole too [measured, seeds 1-5 of the 6 pt Letter page: Helvetica 5/5 pages split clean,
+//   blurred, tilted 2 degrees and noisy; Times 4/5 clean, 4/5 noisy, 0/5 blurred, 0/5 tilted].
+//   Telling a false rule from an underline PSM 3 would remove needs its own accuracy A/B;
 // - two blocks overlap, or a padded crop cannot be clipped clear of the other blocks;
 // - there are more blocks than units allowed (forms, newsletters: many small PSM 6 reads are
 //   where PSM 6 and PSM 3 differ most), or a block holds less work than `minBlockWork` (a lone
