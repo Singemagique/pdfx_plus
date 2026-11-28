@@ -112,6 +112,11 @@ function canonTokens(bytes: Uint8Array, out: number[]): void {
     // number or operator/keyword
     let j = i
     while (j < n && !isWS(bytes[j]) && !isDelim(bytes[j]) && bytes[j] !== 0x25) j++
+    // A delimiter no branch above takes (a stray `)` outside a string: malformed, but pdf.js and
+    // PDFium render such streams) is a one-byte token. Without this the loop made no progress and
+    // pushed ' ' until the array overflowed (RangeError after ~50 s, freezing open and export). No
+    // integrity record can hold such a stream (none ever finished), so no record changes meaning.
+    if (j === i) j = i + 1
     const tok = bytes.subarray(i, j)
     // A number/keyword token is short; guard the spread against a pathological multi-KB token
     // (String.fromCharCode(...huge) throws RangeError). An oversized token is never a number/keyword,
