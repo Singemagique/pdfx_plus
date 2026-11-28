@@ -3,6 +3,7 @@ import { PDFDocument, PDFName, PDFRawStream, StandardFonts } from 'pdf-lib'
 
 import {
   CANON_ALG,
+  CANON_ALG_ENCRYPTED,
   canonicalNumber,
   compareIntegrity,
   computeIntegrity,
@@ -143,6 +144,14 @@ describe('compareIntegrity (the import tamper gate)', () => {
       pageHashes: [actual.pageHashes[0], 'changed']
     }
     expect(compareIntegrity(actual, record)).toEqual({ tampered: true, changedPages: [2] })
+  })
+
+  it('checks a record tagged pdfx-canon/1+decrypt (an encrypted .pdfx) like pdfx-canon/1', async () => {
+    const a = await integrityOf(await makePdf('one'))
+    const b = await integrityOf(await makePdf('two'))
+    const tagged = { ...a, canonAlg: CANON_ALG_ENCRYPTED }
+    expect(compareIntegrity(a, tagged)).toEqual({ tampered: false, changedPages: [] })
+    expect(compareIntegrity(b, tagged)).toEqual({ tampered: true, changedPages: [1, 2] })
   })
 
   it('treats an absent record or unknown algorithm as clean (cannot prove tampering)', async () => {

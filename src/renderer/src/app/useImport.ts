@@ -9,6 +9,8 @@ import {
 import type { ImportedMirror } from '../pdfx/mirror'
 import type { IntegrityComparison } from '../pdfx/canonicalize'
 import { dedupeNames } from './names'
+import { openNotice } from '../pdfx/protection'
+import type { DocEntry } from '../types'
 import { applyExternalDrop } from './external-drop'
 import type { Collection } from './useCollection'
 import type { DropTarget } from '../canvas/layout'
@@ -47,6 +49,18 @@ export async function tamperGate(
   return choice === 2 ? 'cancel' : choice === 1 ? 'load' : 'skip'
 }
 
+/**
+ * The first open notice of a protected document among `docs` (pdfx/protection.ts `openNotice`),
+ * or null: said when it opens, so its restrictions are known before anyone edits it.
+ */
+export function protectedNotice(docs: readonly DocEntry[]): string | null {
+  for (const d of docs) {
+    const notice = openNotice(d.name, d.pages[0]?.source.protection)
+    if (notice) return notice
+  }
+  return null
+}
+
 /** `tamperGate` bound to the real dialog. */
 const gate = (
   mirror: ImportedMirror | null,
@@ -69,6 +83,7 @@ export function useImport(
       const failed: string[] = []
       /** Why the protected ones failed (a password is needed, …), by file name. */
       const why = new Map<string, string>()
+      let notice: string | null = null
       for (const file of files) {
         try {
           const conv = findConverter(file.name, file.data)
@@ -80,6 +95,7 @@ export function useImport(
           const decision = await gate(mirror, integrity)
           if (decision === 'cancel') continue // Cancel → don't open this file at all
           setDocs((prev) => [...prev, ...dedupeNames(prev, entries)])
+          notice ??= protectedNotice(entries)
           if (decision === 'load' && mirror) loadEditState(mirror)
         } catch (error) {
           console.error(`Failed to import ${file.name}`, error)
@@ -95,6 +111,7 @@ export function useImport(
         flash(
           `Could not open ${failed.join(', ')}${why.size ? ' (password-protected PDFs aren’t supported yet)' : ''}`
         )
+      else if (notice) flash(notice)
     },
     [flash, setBusy, setDocs, loadEditState]
   )

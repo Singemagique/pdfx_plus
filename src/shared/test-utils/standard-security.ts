@@ -52,7 +52,7 @@ function aesCbc(bits: number, key: Buffer, iv: Buffer, data: Buffer, pad = true)
 }
 
 /** ISO 32000-2 Algorithm 2.B. */
-function hash2B(pw: Buffer, salt: Buffer, udata: Buffer): Buffer {
+export function hash2B(pw: Buffer, salt: Buffer, udata: Buffer): Buffer {
   let k = createHash('sha256')
     .update(Buffer.concat([pw, salt, udata]))
     .digest()

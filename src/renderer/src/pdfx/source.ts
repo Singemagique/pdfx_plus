@@ -4,7 +4,7 @@ import { findConverter } from './convert'
 import { isFreshImageImport } from './images'
 import { rendererPdfjsAssetOptions } from './pdfjs-assets'
 import { deserializeMirror, type ImportedMirror } from './mirror'
-import { CANON_ALG, compareIntegrity, integrityOf, type IntegrityComparison } from './canonicalize'
+import { compareIntegrity, integrityOf, isCanonAlg, type IntegrityComparison } from './canonicalize'
 import type { DocEntry, PageEntry, PdfSource } from '../types'
 import { IMAGE_IMPORT_PRODUCER } from '../../../shared/ocr/triage'
 import { protectionOf, type SourceProtection } from './protection'
@@ -221,7 +221,7 @@ async function checkIntegrity(
   bytes: Uint8Array,
   record?: { canonAlg: string; flattenedSha256: string; pageHashes: string[] }
 ): Promise<IntegrityComparison> {
-  if (record?.canonAlg !== CANON_ALG) return CLEAN // unknown/absent alg → can't prove tampering
+  if (!isCanonAlg(record?.canonAlg)) return CLEAN // unknown/absent alg → can't prove tampering
   try {
     return compareIntegrity(await integrityOf(bytes), record)
   } catch {

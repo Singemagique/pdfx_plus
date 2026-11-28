@@ -38,10 +38,14 @@ Drag and drop `.pdf` or `.pdfx` files anywhere in the window. Each document rend
 Beyond bundling, PDFx is a full editor: page transforms (rotate/crop), PNG stamps, annotations (text, ink, highlight, shapes), AcroForm form filling, **true** content redaction, and digital signatures — visual/ink plus cryptographic **PAdES** (baseline B-B through long-term **B-LT/B-LTA**) from a `.p12`/PFX file, a PKCS#11 smart card, or the Windows certificate store. Edits flatten into the PDF so any viewer sees them, and are mirrored in a backward-compatible manifest so a `.pdfx` reopens fully editable.
 
 **Protected PDFs.** A PDF whose author restricted what readers may do (an owner password: no
-printing, no copying text, no changes) opens without a password, as in any viewer. PDFx exports,
-signs and redacts it only when its permissions allow everything; otherwise the export is refused
-with a message that names the document, instead of writing a copy without its restrictions. Text
-recognition skips such PDFs. PDFs that need a password to open are not supported yet.
+printing, no copying text, no changes) opens without a password, as in any viewer, and PDFx says
+what its permissions allow when it opens. Exports keep those restrictions: the saved PDF, ZIP entry
+or .pdfx is encrypted again with the same permissions, and the "Saved" message lists them. What the
+permissions don't allow is refused with a message that names the document: changing the pages
+(annotations, crop, redaction) needs the "changes" permission, and copying pages into a new PDF
+needs "assemble pages" or "changes". Such a document can't be signed yet, and a .pdfx can't mix it
+with documents that are restricted differently (save it on its own, or export as PDF or ZIP).
+Text recognition skips protected PDFs. PDFs that need a password to open are not supported yet.
 
 See [SPEC.md](SPEC.md) for the format. It is short: the entire trick is one embedded JSON manifest.
 

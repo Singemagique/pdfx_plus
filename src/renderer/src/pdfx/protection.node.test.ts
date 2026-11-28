@@ -11,15 +11,24 @@ import 'pdfjs-dist/legacy/build/pdf.worker.mjs'
 import {
   ALL_RIGHTS,
   RIGHT,
+  allows,
   assertExportable,
+  canModify,
   exportRefusal,
   isUnrestricted,
   normalizeRights,
   ocrPermitted,
+  openNotice,
+  outputRights,
+  pageNeeds,
   ProtectedSourceError,
+  restrictionNote,
   unlockOwnerProtected,
   type SourceProtection
 } from './protection'
+import type { EditLayer } from './build'
+import { makePageKey, type Overlay } from '../edit/model'
+import type { PackedOcrPage } from '../../../shared/ocr/types'
 import {
   loadSource,
   PasswordRequiredError,
@@ -260,54 +269,181 @@ function docWith(name: string, protection?: SourceProtection): DocEntry {
   return { id: name, name, pages: [{ id: `${name}-p`, source, pageIndex: 0, width: 1, height: 1 }] }
 }
 
-describe('the export gate (no re-encryption: unrestricted sources only)', () => {
-  it('lets unprotected and fully permitted sources through, for every kind', () => {
-    for (const kind of ['pdf', 'pdfx', 'zip', 'sign'] as const) {
-      expect(exportRefusal([docWith('A')], kind)).toBeNull()
-      expect(exportRefusal([docWith('A'), docWith('B', prot(ALL_RIGHTS))], kind)).toBeNull()
-      // "Extract for accessibility" alone missing removes nothing "extract" does not grant.
-      expect(exportRefusal([docWith('B', prot(ALL_RIGHTS & ~RIGHT.access))], kind)).toBeNull()
-    }
+describe('the export gate', () => {
+  const KINDS = ['pdf', 'pdfx', 'zip', 'sign'] as const
+  const key = (name: string): string => makePageKey(name, 0)
+  const overlay = (name: string, type: 'highlight' | 'redaction' = 'highlight'): Overlay =>
+    ({
+      id: `${type}-${name}`,
+      pageKey: key(name),
+      z: 0,
+      createdAt: 0,
+      geom: { x: 1, y: 1, w: 10, h: 10, rotation: 0, opacity: 1 },
+      type,
+      ...(type === 'redaction' ? { fill: { r: 0, g: 0, b: 0 } } : { color: { r: 1, g: 1, b: 0 } })
+    }) as Overlay
+  const OCR_PAGE = {} as PackedOcrPage
+  /** The edit layers of the matrix, on the page of document `name`. */
+  const EDITS: Record<string, (name: string) => Partial<EditLayer> | undefined> = {
+    none: () => undefined,
+    rotate: (n) => ({ overlays: new Map(), rotations: new Map([[key(n), 90]]) }),
+    overlay: (n) => ({ overlays: new Map([[key(n), [overlay(n)]]]) }),
+    crop: (n) => ({ overlays: new Map(), crops: new Map([[key(n), { x: 0, y: 0, w: 5, h: 5 }]]) }),
+    redaction: (n) => ({ overlays: new Map([[key(n), [overlay(n, 'redaction')]]]) }),
+    removeText: (n) => ({ overlays: new Map(), ocrSelect: new Map([[key(n), null]]) }),
+    ocrLayer: (n) => ({ overlays: new Map(), ocr: new Map([[key(n), OCR_PAGE]]) })
+  }
+  const RIGHTS: Record<string, number> = {
+    nothing: 0,
+    assemble: RIGHT.assemble,
+    modify: RIGHT.modify,
+    'modify+extract': RIGHT.modify | RIGHT.extract,
+    all: ALL_RIGHTS
+  }
+  /** Which edits each grant allows (the rest are refused). */
+  const ALLOWED: Record<string, string[]> = {
+    nothing: [],
+    assemble: ['none', 'rotate'],
+    modify: ['none', 'rotate', 'overlay', 'crop', 'redaction', 'removeText'],
+    'modify+extract': Object.keys(EDITS),
+    all: Object.keys(EDITS)
+  }
+
+  it('the rights × edits matrix (PDF and ZIP)', () => {
+    for (const [grant, rights] of Object.entries(RIGHTS))
+      for (const [edit, layer] of Object.entries(EDITS))
+        for (const kind of ['pdf', 'zip'] as const) {
+          const refusal = exportRefusal([docWith('P', prot(rights))], layer('P'), kind)
+          expect(refusal === null, `${grant} / ${edit} / ${kind}`).toBe(
+            ALLOWED[grant].includes(edit)
+          )
+        }
   })
 
-  it('refuses any restricted source, naming its document and what is restricted', () => {
-    const docs = [docWith('Mine'), docWith('Contract', prot(RIGHT.modify | RIGHT.extract))]
-    expect(exportRefusal(docs, 'pdf')?.message).toBe(
-      '“Contract” is protected: its permissions don’t allow printing, rearranging pages and comments and form filling, and PDFx can’t yet save a copy that keeps those restrictions.'
+  it('pageNeeds / allows', () => {
+    expect(pageNeeds(undefined, 'k')).toBe('assemble')
+    expect(pageNeeds(EDITS.rotate('P'), key('P'))).toBe('assemble')
+    expect(pageNeeds(EDITS.overlay('P'), key('P'))).toBe('modify')
+    expect(pageNeeds(EDITS.overlay('P'), key('Q'))).toBe('assemble') // another page's edit
+    expect(pageNeeds(EDITS.ocrLayer('P'), key('P'))).toBe('modify+extract')
+    expect(allows(RIGHT.modify, 'assemble')).toBe(true) // modify implies assembling
+    expect(allows(RIGHT.extract, 'modify+extract')).toBe(false)
+  })
+
+  it('names the document, the page and what is missing', () => {
+    const docs = [docWith('Mine'), docWith('Contract', prot(0))]
+    expect(exportRefusal(docs, undefined, 'pdf')?.message).toBe(
+      '“Contract” is protected: its permissions don’t allow copying its pages into a new PDF.'
     )
-    expect(exportRefusal([docWith('Locked', prot(0))], 'zip')?.message).toContain(
-      'don’t allow printing, copying text, changes and comments and form filling'
+    expect(
+      exportRefusal([docWith('C', prot(RIGHT.assemble))], EDITS.overlay('C'), 'pdf')?.message
+    ).toBe(
+      '“C” is protected: its permissions don’t allow changes, so your edits on page 1 can’t be exported.'
     )
-    expect(exportRefusal([docWith('C', prot(ALL_RIGHTS & ~RIGHT.printHq))], 'sign')?.message).toContain('allow high-quality printing,') // prettier-ignore
-    const fillOnly = RIGHT.print | RIGHT.printHq | RIGHT.extract | RIGHT.modify | RIGHT.fill
-    expect(exportRefusal([docWith('D', prot(fillOnly))], 'pdf')?.message).toContain(
-      'allow rearranging pages and comments,'
+    expect(
+      exportRefusal([docWith('C', prot(RIGHT.modify))], EDITS.ocrLayer('C'), 'pdf')?.message
+    ).toMatch(
+      /^“C” is protected: its permissions don’t allow copying its text, so the recognized text on page 1 can’t be exported\./
+    )
+    expect(
+      exportRefusal([docWith('Odd', prot(ALL_RIGHTS, false))], undefined, 'pdfx')?.message
+    ).toBe('“Odd” is protected, and PDFx couldn’t prepare it for export.')
+  })
+
+  it('Sign: refused whenever the output would keep a restriction', () => {
+    expect(
+      exportRefusal([docWith('A'), docWith('B', prot(ALL_RIGHTS))], undefined, 'sign')
+    ).toBeNull()
+    expect(
+      exportRefusal([docWith('B', prot(ALL_RIGHTS & ~RIGHT.access))], undefined, 'sign')
+    ).toBeNull()
+    expect(
+      exportRefusal([docWith('B', prot(ALL_RIGHTS & ~RIGHT.print))], undefined, 'sign')?.message
+    ).toBe('“B” is protected; PDFx can’t sign a copy that keeps its restrictions yet.')
+  })
+
+  it('.pdfx: never mixes documents whose rights differ', () => {
+    const restricted = (n: string): DocEntry => docWith(n, prot(RIGHT.modify | RIGHT.assemble))
+    // Alone, or with documents restricted the same way: fine.
+    expect(exportRefusal([restricted('A')], undefined, 'pdfx')).toBeNull()
+    expect(exportRefusal([restricted('A'), restricted('B')], undefined, 'pdfx')).toBeNull()
+    // With the user's own document: refused (it would inherit the restrictions on reopen).
+    expect(exportRefusal([docWith('Mine'), restricted('A')], undefined, 'pdfx')?.message).toBe(
+      '“A” is protected: save it as a .pdfx of its own, or export the collection as PDF or ZIP, so its restrictions don’t pass to the other documents.'
+    )
+    expect(
+      exportRefusal([restricted('A'), docWith('B', prot(RIGHT.modify))], undefined, 'pdfx')
+    ).not.toBeNull()
+    // A PDF or a ZIP of the same collection is a new document: allowed.
+    expect(exportRefusal([docWith('Mine'), restricted('A')], undefined, 'pdf')).toBeNull()
+    expect(exportRefusal([docWith('Mine'), restricted('A')], undefined, 'zip')).toBeNull()
+  })
+
+  it('outputRights: the intersection, extraction for accessibility always kept, null when full', () => {
+    expect(outputRights([{}, { protection: prot(ALL_RIGHTS) }])).toBeNull()
+    expect(outputRights([{ protection: prot(ALL_RIGHTS & ~RIGHT.access) }])).toBeNull()
+    expect(outputRights([{}, { protection: prot(RIGHT.modify | RIGHT.print) }])).toBe(
+      RIGHT.modify | RIGHT.print | RIGHT.access
+    )
+    expect(
+      outputRights([
+        { protection: prot(RIGHT.modify | RIGHT.print) },
+        { protection: prot(RIGHT.modify | RIGHT.extract) }
+      ])
+    ).toBe(RIGHT.modify | RIGHT.access)
+    expect(outputRights([{ protection: prot(ALL_RIGHTS, false) }])).toBe(RIGHT.access & 0)
+  })
+
+  it('the saved note and the open notice', () => {
+    const r = prot(RIGHT.modify | RIGHT.assemble | RIGHT.annotate | RIGHT.fill)
+    expect(restrictionNote([docWith('Mine'), docWith('Contract', r)], 'pdf')).toBe(
+      ' · keeps the restrictions of “Contract” (no printing, no copying text)'
+    )
+    expect(restrictionNote([docWith('Mine'), docWith('Contract', prot(ALL_RIGHTS))], 'pdf')).toBe(
+      ''
+    )
+    expect(restrictionNote([docWith('Mine'), docWith('Contract', r)], 'zip')).toContain(
+      '“Contract”'
+    )
+    expect(openNotice('A', undefined)).toBeNull()
+    expect(openNotice('A', prot(ALL_RIGHTS))).toBeNull()
+    expect(openNotice('A', r)).toBe(
+      '“A” is protected: exports keep its restrictions (no printing, no copying text).'
+    )
+    expect(openNotice('A', prot(RIGHT.assemble))).toBe(
+      '“A” is protected: its pages can be exported and reordered, but not changed.'
+    )
+    expect(openNotice('A', prot(RIGHT.print))).toBe(
+      '“A” is protected: its permissions don’t allow changes or copying its pages.'
+    )
+    expect(openNotice('A', prot(ALL_RIGHTS, false))).toBe(
+      '“A” is protected: PDFx can show it but not export it.'
     )
   })
 
-  it('refuses a source PDFx could not decrypt', () => {
-    expect(exportRefusal([docWith('Odd', prot(ALL_RIGHTS, false))], 'pdfx')?.message).toBe(
-      '“Odd” is protected, and PDFx couldn’t prepare it for export.'
-    )
+  it('the build backstop throws ProtectedSourceError on the same rules', () => {
+    const page = (protection?: SourceProtection) => ({ sourceKey: 'P', pageIndex: 0, protection })
+    expect(() => assertExportable([page(), page(prot(ALL_RIGHTS))], undefined, 'pdf')).not.toThrow()
+    expect(() => assertExportable([page(prot(RIGHT.assemble))], undefined, 'pdf')).not.toThrow()
+    expect(() => assertExportable([page(prot(RIGHT.assemble))], EDITS.overlay('P'), 'pdf')).toThrow(ProtectedSourceError) // prettier-ignore
+    expect(() => assertExportable([page(prot(RIGHT.modify))], undefined, 'sign')).toThrow(ProtectedSourceError) // prettier-ignore
+    expect(() => assertExportable([page(prot(ALL_RIGHTS, false))], undefined, 'zip')).toThrow(ProtectedSourceError) // prettier-ignore
   })
 
-  it('the build backstop throws ProtectedSourceError on the same pages', () => {
-    expect(() => assertExportable([{}, { protection: prot(ALL_RIGHTS) }])).not.toThrow()
-    expect(() => assertExportable([{ protection: prot(RIGHT.modify) }])).toThrow(
-      ProtectedSourceError
-    )
-    expect(() => assertExportable([{ protection: prot(ALL_RIGHTS, false) }])).toThrow(
-      ProtectedSourceError
-    )
-  })
-
-  it('isUnrestricted / ocrPermitted', () => {
+  it('isUnrestricted / canModify / ocrPermitted', () => {
     expect(isUnrestricted(undefined)).toBe(true)
     expect(isUnrestricted(prot(ALL_RIGHTS))).toBe(true)
     expect(isUnrestricted(prot(RIGHT.modify))).toBe(false)
+    expect(canModify(prot(RIGHT.modify))).toBe(true)
+    expect(canModify(prot(RIGHT.modify, false))).toBe(false)
     // OCR parity with 1.1.4: every protected source stays `protected` (no plaintext is sent).
     expect(ocrPermitted(undefined)).toBe(true)
     expect(ocrPermitted(prot(ALL_RIGHTS))).toBe(false)
+  })
+
+  it('every kind lets an unprotected collection through', () => {
+    for (const kind of KINDS)
+      expect(exportRefusal([docWith('A')], EDITS.ocrLayer('A'), kind)).toBeNull()
   })
 })
 
@@ -402,7 +538,7 @@ describe('loadSource decrypts an owner-password source once, at open', () => {
     const { source } = await loadSource(f.bytes)
     expect(source.bytes).toBe(f.bytes)
     expect(source.protection?.readable).toBe(false)
-    expect(exportRefusal([{ id: 'd', name: 'Odd', pages: [{ id: 'p', source, pageIndex: 0, width: 1, height: 1 }] }], 'pdf')).not.toBeNull() // prettier-ignore
+    expect(exportRefusal([{ id: 'd', name: 'Odd', pages: [{ id: 'p', source, pageIndex: 0, width: 1, height: 1 }] }], undefined, 'pdf')).not.toBeNull() // prettier-ignore
     await source.pdf.destroy()
   })
 

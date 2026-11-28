@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef } from 'react'
 import { zipSync } from 'fflate'
 import { buildPdf, buildPdfx, stripExtension } from '../pdfx/format'
-import type { EditLayer } from '../pdfx/build'
+import type { BuildReport, EditLayer } from '../pdfx/build'
 import { toExportPage, type ExportPageRef } from '../pdfx/source'
 import {
   applyRedactedBytes,
@@ -14,7 +14,7 @@ import { summarizeDss, dssNote } from '../pdfx/dss-info'
 import { withOcrLayer } from '../pdfx/ocr-export'
 import { noOcrExportSource, type OcrExportSource } from '../ocr/export-source'
 import { makePageKey, type SignaturePlacement } from '../edit/model'
-import { exportRefusal, type ExportKind } from '../pdfx/protection'
+import { exportRefusal, restrictionNote, type ExportKind } from '../pdfx/protection'
 import type { DocEntry } from '../types'
 
 const PDFX_FILTER = { name: 'PDFX', extensions: ['pdfx'] }
@@ -44,6 +44,15 @@ const livePageKeys = (docs: DocEntry[]): Set<string> =>
 const redactedNote = (n: number): string =>
   n > 0
     ? ` · ${n} annotation${n === 1 ? '' : 's'} under a redaction ${n === 1 ? 'was' : 'were'} removed`
+    : ''
+
+/**
+ * With recognized text excluded, a page of a protected source that does not allow changes keeps
+ * the PDFx text layer it already had (build.ts `dropsSourceOcr`): say so rather than imply it went.
+ */
+const keptOcrNote = (report: BuildReport): string =>
+  report.keptProtectedOcr > 0
+    ? ` · recognized text already in ${report.keptProtectedOcr === 1 ? 'a protected page was' : `${report.keptProtectedOcr} protected pages was`} kept (its permissions don’t allow removing it)`
     : ''
 
 export function useExport(
@@ -85,7 +94,8 @@ export function useExport(
         redacted: RedactedSources,
         filename: string,
         layer: EditLayer,
-        docs: DocEntry[]
+        docs: DocEntry[],
+        report: BuildReport
       ) => Promise<Uint8Array>
     ) => {
       if (latest.current.docs.length === 0) {
@@ -94,7 +104,7 @@ export function useExport(
       }
       // A protected source whose permissions this export would not keep (pdfx/protection.ts):
       // refused before any prompt or dialog, so nothing is asked for an export that cannot happen.
-      const early = exportRefusal(latest.current.docs, kind)
+      const early = exportRefusal(latest.current.docs, latest.current.editLayer, kind)
       if (early) {
         flash(early.message)
         return
@@ -118,8 +128,8 @@ export function useExport(
           flash('Nothing to export')
           return
         }
-        // Again on what the collection is now: a protected page may have been added meanwhile.
-        const late = exportRefusal(docs, kind)
+        // Again on what the collection is now: a protected page or an edit may have come meanwhile.
+        const late = exportRefusal(docs, editLayer, kind)
         if (late) {
           flash(late.message)
           return
@@ -136,12 +146,21 @@ export function useExport(
           includeOcr ? ocr.snapshotFor(docs, editLayer) : undefined,
           { include: includeOcr, removed: redacted.removed }
         )
-        const bytes = await build(redacted, filename, layer, docs)
+        // And with the recognized text: a new layer on a protected page also needs "extract".
+        const withText = exportRefusal(docs, layer, kind)
+        if (withText) {
+          flash(withText.message)
+          return
+        }
+        const report: BuildReport = { keptProtectedOcr: 0 }
+        const bytes = await build(redacted, filename, layer, docs, report)
         const saved = await window.api.writeFile(path, bytes)
         // Overlays a redaction covered are gone from the saved file — tell the user how many. Only
         // live pages count: a deleted page's overlays linger for undo but were never saved.
         const removed = countRedactedOverlays(editLayer.overlays, livePageKeys(docs))
-        flash(`Saved ${saved}${redactedNote(removed)}`)
+        flash(
+          `Saved ${saved}${redactedNote(removed)}${restrictionNote(docs, kind)}${keptOcrNote(report)}`
+        )
       } catch (error) {
         console.error('Export failed', error)
         flash(`Export failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -160,7 +179,7 @@ export function useExport(
         kind,
         `untitled.${kind}`,
         kind === 'pdfx' ? PDFX_FILTER : PDF_FILTER,
-        (redacted, filename, layer, docs) =>
+        (redacted, filename, layer, docs, report) =>
           kind === 'pdfx'
             ? buildPdfx(
                 docs.map((doc) => ({
@@ -168,9 +187,10 @@ export function useExport(
                   pages: applyRedactedBytes(doc.pages.map(toExportPage), redacted)
                 })),
                 stripExtension(filename).replace(/\.pdf$/i, ''),
-                layer
+                layer,
+                { report }
               )
-            : buildPdf(flatExportPages(docs, redacted), layer)
+            : buildPdf(flatExportPages(docs, redacted), layer, { report })
       ),
     [saveWith]
   )
@@ -192,7 +212,7 @@ export function useExport(
         flash('Nothing to sign')
         return false
       }
-      const early = exportRefusal(latest.current.docs, 'sign')
+      const early = exportRefusal(latest.current.docs, latest.current.editLayer, 'sign')
       if (early) {
         flash(early.message)
         return false
@@ -209,7 +229,7 @@ export function useExport(
           flash('Nothing to sign')
           return false
         }
-        const late = exportRefusal(docs, 'sign')
+        const late = exportRefusal(docs, editLayer, 'sign')
         if (late) {
           flash(late.message)
           return false
@@ -229,12 +249,18 @@ export function useExport(
           includeRecognizedText ? ocr.snapshotFor(docs, editLayer) : undefined,
           { include: includeRecognizedText, removed: redacted.removed }
         )
+        const withText = exportRefusal(docs, layer, 'sign')
+        if (withText) {
+          flash(withText.message)
+          return false
+        }
         const flat = await buildPdf(
           flatExportPages(docs, redacted),
           layer,
           // Strip any existing (empty) signature fields so the signed output carries only our
-          // signature, not a leftover field a viewer would offer to sign.
-          { stripSignatureFields: true }
+          // signature, not a leftover field a viewer would offer to sign. An output that would
+          // keep a protected source's restrictions cannot be signed (protection.ts).
+          { stripSignatureFields: true, requireUnrestricted: true }
         )
         const signed = await sign(flat)
         const saved = await window.api.writeFile(path, signed)
@@ -371,21 +397,27 @@ export function useExport(
   // One flat PDF per document, zipped: same shell, different bytes.
   const exportZip = useCallback(
     () =>
-      saveWith('zip', 'untitled.zip', ZIP_FILTER, async (redacted, _filename, layer, docs) => {
-        const entries: Record<string, Uint8Array> = {}
-        const used = new Set<string>()
-        for (const doc of docs) {
-          const safeName = doc.name.replace(ILLEGAL_FILENAME_CHARS, '-').trim() || 'Untitled'
-          let filename = `${safeName}.pdf`
-          for (let n = 2; used.has(filename); n++) filename = `${safeName} (${n}).pdf`
-          used.add(filename)
-          entries[filename] = await buildPdf(
-            applyRedactedBytes(doc.pages.map(toExportPage), redacted),
-            layer
-          )
+      saveWith(
+        'zip',
+        'untitled.zip',
+        ZIP_FILTER,
+        async (redacted, _filename, layer, docs, report) => {
+          const entries: Record<string, Uint8Array> = {}
+          const used = new Set<string>()
+          for (const doc of docs) {
+            const safeName = doc.name.replace(ILLEGAL_FILENAME_CHARS, '-').trim() || 'Untitled'
+            let filename = `${safeName}.pdf`
+            for (let n = 2; used.has(filename); n++) filename = `${safeName} (${n}).pdf`
+            used.add(filename)
+            entries[filename] = await buildPdf(
+              applyRedactedBytes(doc.pages.map(toExportPage), redacted),
+              layer,
+              { report }
+            )
+          }
+          return zipSync(entries)
         }
-        return zipSync(entries)
-      }),
+      ),
     [saveWith]
   )
 

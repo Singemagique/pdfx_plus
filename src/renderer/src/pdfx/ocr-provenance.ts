@@ -24,7 +24,7 @@ import {
 } from 'pdf-lib'
 
 import type { PackedOcrPage } from '../../../shared/ocr/types'
-import { CANON_ALG, integrityOf, type IntegrityRecord } from './canonicalize'
+import { integrityOf, isCanonAlg, type IntegrityRecord } from './canonicalize'
 import { MANIFEST_NAME, readOcrProvenance, type ManifestOcrPage, type PdfxManifest } from './format'
 
 /** What an output page's layer is recorded as, before its (doc, page) position is known. */
@@ -121,7 +121,7 @@ export async function sourceProvenance(
   if (!records.size) return out
   const integrity = manifest?.integrity as Partial<IntegrityRecord> | undefined
   let hashes: readonly string[] | null = null
-  if (integrity?.canonAlg === CANON_ALG) {
+  if (isCanonAlg(integrity?.canonAlg)) {
     try {
       hashes = (await integrityOf(bytes)).pageHashes
     } catch {

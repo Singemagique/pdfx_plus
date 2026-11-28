@@ -609,10 +609,10 @@ function builtLayer(path: string): EditLayer {
 // ---- Protected sources (DESIGN.md §3.0 #17, pdfx/protection.ts) ----
 
 describe('a protected source is refused before any prompt or dialog', () => {
-  /** A page of an owner-password source whose author restricted printing and copying. */
-  const restricted = (): DocEntry[] => {
+  /** A page of an owner-password source that grants `rights` (default: nothing at all). */
+  const restricted = (rights = 0): DocEntry[] => {
     const p = page()
-    p.source = { ...p.source, protection: { revision: 6, rawP: -3880, rights: 0x18, readable: true } } // prettier-ignore
+    p.source = { ...p.source, protection: { revision: 6, rawP: -3904 | rights, rights, readable: true } } // prettier-ignore
     return [{ id: 'd1', name: 'Contract', pages: [p] }]
   }
   const all: Array<[string, (e: Exports) => Promise<unknown>]> = [
@@ -672,6 +672,47 @@ describe('a protected source is refused before any prompt or dialog', () => {
       expect(busy).toEqual([true, false])
     }
   )
+
+  it('an edit the permissions do not allow is refused, naming the page', async () => {
+    const flash = vi.fn()
+    // "Assemble" only: the page may be exported unchanged, not with a highlight on it.
+    const docs = restricted(0x400)
+    const { exportCollection } = await mountExport(docs, layer([highlight(0, geom(1, 1, 5, 5))]), vi.fn(), flash) // prettier-ignore
+    await act(async () => {
+      await exportCollection('pdf')
+    })
+    expect(flash).toHaveBeenCalledWith(
+      '“Contract” is protected: its permissions don’t allow changes, so your edits on page 1 can’t be exported.'
+    )
+    expect(chooseSavePath).not.toHaveBeenCalled()
+  })
+
+  it('an allowed export of a restricted source says what it keeps', async () => {
+    const flash = vi.fn()
+    const { exportCollection, exportZip } = await mountExport(restricted(0x40c), layer(), vi.fn(), flash) // prettier-ignore
+    await act(async () => {
+      await exportCollection('pdf')
+      await exportZip()
+    })
+    const kept =
+      ' · keeps the restrictions of “Contract” (no high-quality printing, no copying text, no comments and form filling)'
+    expect(flash.mock.calls).toEqual([[`Saved untitled.pdf${kept}`], [`Saved untitled.zip${kept}`]])
+  })
+
+  it('says when recognized text was kept on pages that may not change', async () => {
+    const flash = vi.fn()
+    vi.mocked(buildPdf).mockImplementationOnce(async (_pages, _layer, opts) => {
+      if (opts?.report) opts.report.keptProtectedOcr = 2
+      return new Uint8Array([1])
+    })
+    const { exportCollection } = await mountExport(oneDoc(), layer(), vi.fn(), flash)
+    await act(async () => {
+      await exportCollection('pdf')
+    })
+    expect(flash).toHaveBeenCalledWith(
+      'Saved untitled.pdf · recognized text already in 2 protected pages was kept (its permissions don’t allow removing it)'
+    )
+  })
 
   it('a source with every right granted exports as usual', async () => {
     const flash = vi.fn()
