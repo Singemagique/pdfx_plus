@@ -142,7 +142,14 @@ export function LangDownloadPrompt({
       setNote(
         `That file is ${langName(r.code)} language data; it’s installed. ${info.name} needs ${langFileName(info.code)}.`
       )
-    else setNote(installErrorCopy(r, info))
+    else if (r.error === 'needs-confirmation') {
+      // Not the catalogue's file for this language: PDFx does not install an unverified file from
+      // here (its "can't verify" confirmation lives in the language list's Install from file…).
+      langs.discardUntrusted(r.token)
+      setNote(
+        `That file isn’t PDFx’s ${info.name} language data. ${info.name} needs ${langFileName(info.code)}, from the address above.`
+      )
+    } else setNote(installErrorCopy(r, info))
   }
 
   const onKeyDown = (e: React.KeyboardEvent): void => {

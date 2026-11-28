@@ -446,10 +446,12 @@ export function formatSize(bytes: number): string {
   return `${mb < 0.1 ? mb.toFixed(2) : mb.toFixed(1)} MB`
 }
 
-/** A catalogue language as the picker lists it. */
+/** A catalogue language (or one of the user's own files) as the picker lists it. */
 export interface LangOption extends LangInfo {
   /** CJK: carries CJK_NOTE. */
   cjk: boolean
+  /** The user's own file: shown with the NOT_VERIFIED badge (a separate element) and Remove. */
+  user?: boolean
   /** Download group: "2.7 MB from cdn.jsdelivr.net". */
   detail?: string
 }
@@ -471,7 +473,13 @@ export function langOption(
       : progress
         ? downloadingCopy(progress)
         : `${formatSize(p.bytes)} from ${p.host}`
-  return { code: p.code, label, cjk: CJK_SCRIPTS.has(p.script), ...(detail ? { detail } : {}) }
+  if (p.origin === 'user') return { code: p.code, label: p.name, cjk: false, user: true }
+  return {
+    code: p.code,
+    label,
+    cjk: !!p.script && CJK_SCRIPTS.has(p.script),
+    ...(detail ? { detail } : {})
+  }
 }
 
 /** The CJK quality note as a sentence, for the consent (§3.2.5 "Quality labels"). */
@@ -498,9 +506,30 @@ export function offlineCopy(name: string): string {
   return `Connect to the internet once to add ${name}, or choose a language that’s already installed.`
 }
 
-/** Install from file… refused a file (§3.2.5). */
-export const INSTALL_REFUSED =
-  'This file isn’t one of the language files PDFx knows. PDFx 1.1.4 only installs its own language files.'
+/** Install from file… refused a file the catalogue does not know (§3.2.5). */
+export const INSTALL_REFUSED = 'This file isn’t one of the language files PDFx knows.'
+
+/** The engine's trial refused an unverified file (D6). */
+export const INSTALL_INVALID =
+  'PDFx couldn’t use this file. It isn’t a working Tesseract LSTM language file (tessdata_best or tessdata_fast style).'
+
+/** The badge beside the user's own files, always its own element (never part of the label). */
+export const NOT_VERIFIED = 'Not verified'
+
+/**
+ * The "can't verify" confirmation before an unknown language file reaches the engine (D6).
+ * Cancel is the default button.
+ */
+export const UNTRUSTED_COPY = {
+  title: 'Install a language file PDFx can’t verify?',
+  body: (fileName: string): string =>
+    `“${fileName}” isn’t one of the language files PDFx knows, so PDFx can’t check where it came from or what’s in it. Language files are read by the text-recognition engine; a damaged or malicious file could make recognition fail or misbehave. Only use language files from sources you trust.`,
+  footnote: (label: string): string =>
+    `PDFx tests the file before adding it. It’s listed as “${label}” (not verified).`,
+  cancel: 'Cancel',
+  confirm: 'Install anyway',
+  testing: 'Testing the file…'
+} as const
 
 /** Install from file… refused a file, with nothing more specific to point at (the picker footer). */
 export const INSTALL_REFUSED_HINT =
@@ -548,9 +577,16 @@ export function installErrorCopy(
   r: LangInstallResult,
   forLang?: Pick<LangPackInfo, 'code' | 'name'>
 ): string | null {
-  if (r.ok || r.error === 'cancelled') return null
+  if (r.ok || r.error === 'cancelled' || r.error === 'needs-confirmation') return null
   if (r.error === 'unreadable') return 'PDFx couldn’t read that file.'
   if (r.error === 'disk') return 'PDFx couldn’t save the language data on this computer.'
+  if (r.error === 'bundled')
+    return `${langName(r.code)} is already included in PDFx; there’s nothing to install.`
+  if (r.error === 'invalid-file') return INSTALL_INVALID
+  if (r.error === 'has-config')
+    return 'PDFx can’t use this file: it carries its own engine settings (a lang.config), which PDFx accepts only in the language files it knows.'
+  if (r.error === 'expired')
+    return 'That file wasn’t installed because the confirmation took too long. Choose it again with Install from file…'
   const refused =
     r.error === 'too-large' ? `${INSTALL_REFUSED} (It is 100 MB or larger.)` : INSTALL_REFUSED
   const hint = forLang

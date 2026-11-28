@@ -14,8 +14,11 @@ import { createLangPacks, type LangPacksApi, type LangPacksStore } from '../../o
 import { createOcrStore, type OcrStore } from '../../ocr/ocr-store'
 import {
   CJK_NOTE,
+  INSTALL_INVALID,
   INSTALL_REFUSED,
   INSTALL_REFUSED_HINT,
+  NOT_VERIFIED,
+  UNTRUSTED_COPY,
   consentCopy,
   downloadErrorCopy,
   offlineCopy
@@ -78,6 +81,11 @@ class FakeLangApi implements LangPacksApi {
   cancels: string[] = []
   installs = 0
   installResult: LangInstallResult = { ok: false, error: 'unknown-file' }
+  /** What Install anyway answers (the trial in main). */
+  untrustedResult: LangInstallResult = { ok: true, code: 'qab_cdef' }
+  untrusted: string[] = []
+  discarded: string[] = []
+  removed: string[] = []
   private finishers = new Map<string, (r: LangDownloadResult) => void>()
   private progressCb: ((p: LangProgress) => void) | null = null
 
@@ -98,6 +106,33 @@ class FakeLangApi implements LangPacksApi {
     if (r.ok)
       this.items = this.items.map((l) => (l.code === r.code ? { ...l, state: 'installed' } : l))
     return r
+  }
+  async installUntrusted(token: string): Promise<LangInstallResult> {
+    this.untrusted.push(token)
+    const r = this.untrustedResult
+    if (r.ok)
+      this.items = [
+        ...this.items,
+        {
+          code: r.code,
+          name: 'My Model',
+          nativeName: 'My Model',
+          origin: 'user',
+          bytes: 9000,
+          host: '',
+          url: '',
+          state: 'installed'
+        }
+      ]
+    return r
+  }
+  async discardUntrusted(token: string): Promise<void> {
+    this.discarded.push(token)
+  }
+  async removeUser(code: string): Promise<boolean> {
+    this.removed.push(code)
+    this.items = this.items.filter((l) => l.code !== code)
+    return true
   }
   onProgress(cb: (p: LangProgress) => void): () => void {
     this.progressCb = cb
@@ -353,9 +388,7 @@ describe('Install from file…', () => {
     expect(q('.ocr-picker-footer [role="status"]')?.textContent).toBe(
       `${INSTALL_REFUSED} ${INSTALL_REFUSED_HINT}`
     )
-    expect(INSTALL_REFUSED).toBe(
-      'This file isn’t one of the language files PDFx knows. PDFx 1.1.4 only installs its own language files.'
-    )
+    expect(INSTALL_REFUSED).toBe('This file isn’t one of the language files PDFx knows.')
     expect(chips()).toEqual(['English'])
   })
 
@@ -366,6 +399,70 @@ describe('Install from file…', () => {
     await click(button('Install from file…'))
     expect(chips()).toEqual(['English', 'Polski — Polish'])
     expect(api.downloads).toEqual([])
+  })
+})
+
+describe('Install from file… of a file PDFx can’t verify (D6)', () => {
+  const NEEDS: LangInstallResult = {
+    ok: false,
+    error: 'needs-confirmation',
+    token: 'f'.repeat(32),
+    fileName: 'My Model',
+    bytes: 9000
+  }
+
+  it('asks first, with Cancel as the default; Cancel discards the staged file', async () => {
+    api.installResult = NEEDS
+    await openDialog()
+    await click(button('+ Add language'))
+    await click(button('Install from file…'))
+    const box = q('.ocr-untrusted[role="alertdialog"]')
+    expect(box).not.toBeNull()
+    expect(box!.querySelector('h3')?.textContent).toBe(UNTRUSTED_COPY.title)
+    expect(box!.textContent).toContain(UNTRUSTED_COPY.body('My Model'))
+    expect(box!.textContent).toContain('Only use language files from sources you trust.')
+    expect(document.activeElement?.textContent).toBe(UNTRUSTED_COPY.cancel)
+    expect(api.untrusted).toEqual([])
+    await click(button(UNTRUSTED_COPY.cancel))
+    expect(api.discarded).toEqual([NEEDS.token])
+    expect(q('.ocr-untrusted')).toBeNull()
+    expect(chips()).toEqual(['English'])
+  })
+
+  it('Install anyway runs the trial; the language is added with a separate "Not verified" badge, and Remove takes it out', async () => {
+    api.installResult = NEEDS
+    await openDialog()
+    await click(button('+ Add language'))
+    await click(button('Install from file…'))
+    await click(button(UNTRUSTED_COPY.confirm))
+    expect(api.untrusted).toEqual([NEEDS.token])
+    // The chip: the label, and the badge as its own element.
+    const chip = [...container.querySelectorAll('.ocr-lang-chip')].at(-1)!
+    expect(chip.querySelector('.ocr-badge-unverified')?.textContent).toBe(NOT_VERIFIED)
+    expect(chip.textContent).toContain('My Model')
+    // The picker lists it in its own group, with Remove.
+    await click(button('+ Add language'))
+    expect(groups().map(([g]) => g)).not.toContain('Your language files') // chosen already
+    const x = container.querySelectorAll<HTMLButtonElement>('.ocr-lang-x')
+    await click(x[x.length - 1])
+    if (!q('.ocr-picker-list')) await click(button('+ Add language'))
+    expect(groups().map(([g]) => g)).toContain('Your language files')
+    const row = q('.ocr-picker-user')
+    expect(row?.querySelector('.ocr-badge-unverified')?.textContent).toBe(NOT_VERIFIED)
+    await click(row!.querySelector<HTMLButtonElement>('.ocr-picker-remove'))
+    expect(api.removed).toEqual(['qab_cdef'])
+    expect(q('.ocr-picker-user')).toBeNull()
+  })
+
+  it('a file that fails its trial says so; nothing is added', async () => {
+    api.installResult = NEEDS
+    api.untrustedResult = { ok: false, error: 'invalid-file' }
+    await openDialog()
+    await click(button('+ Add language'))
+    await click(button('Install from file…'))
+    await click(button(UNTRUSTED_COPY.confirm))
+    expect(q('.ocr-picker-footer [role="status"]')?.textContent).toBe(INSTALL_INVALID)
+    expect(chips()).toEqual(['English'])
   })
 })
 

@@ -146,6 +146,8 @@ function packs(
     adminDir: null,
     fetch,
     catalogue: [AAA.entry, BBB.entry],
+    // No bundled languages unless a test names them (the real ENGINE_DATA has its own tests).
+    bundled: {},
     mirrors: [],
     progressMs: 0,
     onInstalled: (x) => installed.push(x),

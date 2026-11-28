@@ -9,22 +9,45 @@
 //   on one volume). Anything else deletes the .part. Connect timeout 15 s (headers), idle 30 s
 //   (between chunks). A 407 (or a proxy sign-in the app's `login` handler had to refuse) is told
 //   apart from being offline. Stale .part files are deleted at startup. One download per language.
-// - Install from file…: a `.traineddata` or `.gz` under 100 MB, accepted only if its bytes or, for
-//   a .gz, its gunzipped bytes match a catalogue entry (both hashes are compiled in). The file is
-//   copied in the form that matched. Anything else is refused: the engine's model parsers are the
-//   code with the unfixed advisories (D6), so it never sees a file nobody hashed in advance.
-// - Admin-provisioned resources/ocr/tessdata/<code>.traineddata[.gz]: the same hash rule, checked
-//   at startup; a file that does not match is ignored.
-// - The utility process gets only `paths()` from here (main → init / `languages`), and checks every
-//   file against the same compiled hashes again before any thread sees it.
+// - Install from file…: a `.traineddata` or `.gz` under 100 MB. One of the bundled languages is
+//   answered `bundled` (nothing to install). A file whose bytes or, for a .gz, gunzipped bytes match
+//   a catalogue entry (both hashes compiled in) is installed as that language, in the form that
+//   matched: the hash rule, unchanged.
+// - Any other file (D6 follow-up, now that the engine is the patched upstream 5.5.5 build): the
+//   user's own language file. Main gunzips it (bounded: under 100 MB raw too), refuses one with no
+//   Tesseract table of contents, no LSTM model or an embedded lang.config (tessdata-header.ts),
+//   stages the raw bytes as a `.part` in userData/ocr/tessdata-user/ (never next to the catalogue
+//   files) and answers `needs-confirmation` with an opaque token; nothing reaches the engine yet.
+//   Only when the renderer confirms (the user read "PDFx can't verify this file") does a throwaway
+//   "pdfx-ocr-validate" utility process try it (lang-validate.ts: Init + one Recognize + the hOCR
+//   parser, no stderr); a pass renames it to `<code>.traineddata` with a `<code>.json` sidecar (size,
+//   SHA-256, sanitised label). The code is a USER_LANG_RE code minted from the SHA-256 (the same
+//   file gets the same code). A declined, expired (5 min) or failed one is deleted.
+// - Admin-provisioned resources/ocr/tessdata/<code>.traineddata[.gz]: the catalogue hash rule only,
+//   checked at startup; a file that does not match is ignored (admins cannot provision user files).
+// - The utility process gets only `paths()` and `userRecords()` from here (main → init /
+//   `languages`), and checks every file against the compiled hashes (catalogue) or the recorded
+//   ones (user files) again before any thread sees it.
 
-import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open, readdir, readFile, rename, rm, stat, type FileHandle } from 'node:fs/promises'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+  type FileHandle
+} from 'node:fs/promises'
 import { basename, extname, join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 
 import {
   INSTALL_MAX_BYTES,
+  UNTRUSTED_CONFIRM_MS,
+  userLangLabel,
   type LangDownloadError,
   type LangDownloadResult,
   type LangInstallResult,
@@ -32,7 +55,47 @@ import {
   type LangProgress,
   type LangScript
 } from '../../shared/ocr/lang-packs'
-import { LANG_CATALOGUE, LANG_MIRRORS, type CatalogueLang } from './process/engine-manifest'
+import { isUserLang, type UserLangRecord } from '../../shared/ocr/protocol'
+import { checkUntrustedTraineddata } from '../../shared/ocr/tessdata-header'
+import {
+  ENGINE_DATA,
+  LANG_CATALOGUE,
+  LANG_MIRRORS,
+  type CatalogueLang,
+  type ManifestData
+} from './process/engine-manifest'
+
+/** The trial of a staged user file (lang-validate.ts in the app; a fake in tests). */
+export type ValidateLang = (req: {
+  code: string
+  path: string
+  bytes: number
+  sha256: string
+}) => Promise<{ ok: true } | { ok: false; reason: string }>
+
+/** What a `<code>.json` sidecar of a user file holds. */
+interface UserSidecar {
+  label: string
+  bytes: number
+  sha256: string
+  installedAt: string
+}
+
+interface UserInstalled extends UserLangRecord {
+  path: string
+  label: string
+}
+
+interface Staged {
+  code: string
+  part: string
+  bytes: number
+  sha256: string
+  label: string
+  timer: ReturnType<typeof setTimeout>
+}
+
+const SIDECAR_MAX_BYTES = 4096
 
 /** What `net.fetch` / global `fetch` resolve with, as far as a download needs it. */
 export interface FetchResponseLike {
@@ -55,8 +118,22 @@ export interface LangPacksOptions {
   idleTimeoutMs?: number
   /** Minimum ms between two progress events per download. */
   progressMs?: number
-  /** Called when the set of installed languages changes (main tells the utility process). */
-  onInstalled?: (paths: Record<string, string>) => void
+  /**
+   * userData/ocr/tessdata-user: the user's own (unverified) language files. Absent: Install from
+   * file… refuses every file the catalogue does not know (`unknown-file`), as in 1.1.4.
+   */
+  userDir?: string
+  /** The trial a staged user file must pass before it is installed (required with userDir). */
+  validate?: ValidateLang
+  /** The bundled languages' hashes (default ENGINE_DATA): Install from file… answers `bundled`. */
+  bundled?: Readonly<Record<string, ManifestData>>
+  /** How long a staged file waits for the user's answer (default UNTRUSTED_CONFIRM_MS). */
+  confirmMs?: number
+  /**
+   * Called when the set of installed languages changes (main tells the utility process): every
+   * non-bundled language's path, and the records of the user's own files among them.
+   */
+  onInstalled?: (paths: Record<string, string>, userData: Record<string, UserLangRecord>) => void
   /** Called on progress and when a download starts or ends (main tells the renderer). */
   onProgress?: (p: LangProgress) => void
   log?: (line: string) => void
@@ -125,6 +202,12 @@ export class LangPacks {
   private readonly active = new Map<string, Active>()
   /** Install from file… writes in progress, per language (one writer per language at a time). */
   private readonly installing = new Map<string, Promise<LangInstallResult>>()
+  /** The user's own language files, verified against their sidecars (code → file). */
+  private readonly users = new Map<string, UserInstalled>()
+  /** Staged unverified files waiting for the user's answer (token → staging). */
+  private readonly staged = new Map<string, Staged>()
+  /** One untrusted install at a time (staging, confirming or removing). */
+  private userQueue: Promise<unknown> = Promise.resolve()
   private ready: Promise<void> | null = null
 
   constructor(private readonly o: LangPacksOptions) {
@@ -168,16 +251,105 @@ export class LangPacks {
     await look(this.o.dir, 'download')
     if (this.o.adminDir) await look(this.o.adminDir, 'admin')
     for (const [code, i] of found) if (!this.installed.has(code)) this.installed.set(code, i)
-    if (found.size > 0) this.o.onInstalled?.(this.paths())
+    const users = await this.scanUsers()
+    if (found.size > 0 || users > 0) this.notifyInstalled()
+  }
+
+  /**
+   * The user's own files: stale `.part`s go; each `<code>.json` sidecar whose `<code>.traineddata`
+   * still has exactly the recorded size and SHA-256 is installed. Anything else is ignored (never
+   * deleted: the user may have put it there).
+   */
+  private async scanUsers(): Promise<number> {
+    const dir = this.o.userDir
+    if (!dir) return 0
+    let names: string[] = []
+    try {
+      names = await readdir(dir)
+    } catch {
+      return 0
+    }
+    for (const n of names)
+      if (n.endsWith('.part')) await rm(join(dir, n), { force: true }).catch(() => {})
+    let n = 0
+    for (const name of names) {
+      const m = /^(q[a-t][a-z]_[a-z]{4})\.json$/.exec(name)
+      if (!m || this.users.has(m[1])) continue
+      const code = m[1]
+      const rec = await this.readSidecar(join(dir, name)).catch(() => null)
+      if (!rec) continue
+      const path = join(dir, `${code}.traineddata`)
+      try {
+        const s = await stat(path)
+        if (!s.isFile() || s.size !== rec.bytes) continue
+        if (sha256(new Uint8Array(await readFile(path))) !== rec.sha256) continue
+      } catch {
+        continue
+      }
+      this.users.set(code, { path, bytes: rec.bytes, sha256: rec.sha256, label: rec.label })
+      n++
+    }
+    return n
+  }
+
+  private async readSidecar(path: string): Promise<UserSidecar | null> {
+    const s = await stat(path)
+    if (!s.isFile() || s.size > SIDECAR_MAX_BYTES) return null
+    const v = JSON.parse(await readFile(path, 'utf8')) as Partial<UserSidecar>
+    if (
+      typeof v.label !== 'string' ||
+      typeof v.bytes !== 'number' ||
+      !Number.isInteger(v.bytes) ||
+      v.bytes <= 0 ||
+      v.bytes >= INSTALL_MAX_BYTES ||
+      typeof v.sha256 !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(v.sha256)
+    )
+      return null
+    // The label is shown in the UI: sanitised again, whatever the file says.
+    return {
+      label: userLangLabel(v.label),
+      bytes: v.bytes,
+      sha256: v.sha256,
+      installedAt: String(v.installedAt ?? '')
+    }
+  }
+
+  private notifyInstalled(): void {
+    this.o.onInstalled?.(this.paths(), this.userRecords())
   }
 
   /** The verified installed languages, for the utility process (code → absolute path). */
   paths(): Record<string, string> {
-    return Object.fromEntries([...this.installed].map(([c, i]) => [c, i.path]))
+    return Object.fromEntries([
+      ...[...this.installed].map(([c, i]) => [c, i.path]),
+      ...[...this.users].map(([c, u]) => [c, u.path])
+    ])
   }
 
-  /** The catalogue as the picker shows it. */
+  /** The user's own files among `paths()`: what the utility process checks them against. */
+  userRecords(): Record<string, UserLangRecord> {
+    return Object.fromEntries(
+      [...this.users].map(([c, u]) => [c, { bytes: u.bytes, sha256: u.sha256 }])
+    )
+  }
+
+  /** The catalogue as the picker shows it, then the user's own files. */
   list(): LangPackInfo[] {
+    const users: LangPackInfo[] = [...this.users].map(([code, u]) => ({
+      code,
+      name: u.label,
+      nativeName: u.label,
+      origin: 'user',
+      bytes: u.bytes,
+      host: '',
+      url: '',
+      state: 'installed'
+    }))
+    return [...this.catalogueList(), ...users]
+  }
+
+  private catalogueList(): LangPackInfo[] {
     return [...this.catalogue.values()].map((l) => {
       const a = this.active.get(l.code)
       const info: LangPackInfo = {
@@ -395,7 +567,7 @@ export class LangPacks {
       await this.syncDir()
       await rm(join(this.o.dir, `${entry.code}.traineddata`), { force: true }).catch(() => {})
       this.installed.set(entry.code, { path: final, source: 'download' })
-      this.o.onInstalled?.(this.paths())
+      this.notifyInstalled()
       return { ok: true, code: entry.code }
     } catch (e) {
       const kind = e instanceof DownloadFailure ? e.kind : this.classify(e, a).kind
@@ -495,8 +667,10 @@ export class LangPacks {
     } catch {
       return { ok: false, error: 'unreadable' }
     }
+    const bundled = this.matchBundled(bytes)
+    if (bundled) return { ok: false, error: 'bundled', code: bundled }
     const m = this.matchBytes(bytes)
-    if (!m) return { ok: false, error: 'unknown-file' }
+    if (!m) return this.stageUntrusted(path, bytes)
     // One writer per language: wait for another install of it, then take over from a download of
     // it (stopped, its file closed and deleted before this one writes).
     for (let prev = this.installing.get(m.code); prev; prev = this.installing.get(m.code))
@@ -547,8 +721,201 @@ export class LangPacks {
     // One file per language: the form that matched replaces the other.
     await rm(join(this.o.dir, other), { force: true }).catch(() => {})
     this.installed.set(m.code, { path: final, source: 'file' })
-    this.o.onInstalled?.(this.paths())
+    this.notifyInstalled()
     this.o.onProgress?.({ code: m.code, received: 0, total: 0, done: true })
     return { ok: true, code: m.code }
   }
+
+  /** Is this one of the bundled languages' files (gz, raw, or re-compressed)? Its code, or null. */
+  private matchBundled(bytes: Uint8Array): string | null {
+    const bundled = Object.entries(this.o.bundled ?? ENGINE_DATA)
+    if (bundled.length === 0) return null
+    const h = sha256(bytes)
+    for (const [code, d] of bundled)
+      if (
+        (bytes.byteLength === d.bytes && h === d.sha256) ||
+        (bytes.byteLength === d.rawBytes && h === d.rawSha256)
+      )
+        return code
+    if (!isGzipBytes(bytes)) return null
+    const maxRaw = Math.max(0, ...bundled.map(([, d]) => d.rawBytes))
+    let raw: Uint8Array
+    try {
+      raw = new Uint8Array(gunzipSync(bytes, { maxOutputLength: maxRaw + 1 }))
+    } catch {
+      return null
+    }
+    const hr = sha256(raw)
+    for (const [code, d] of bundled)
+      if (raw.byteLength === d.rawBytes && hr === d.rawSha256) return code
+    return null
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // The user's own language files (D6 follow-up).
+
+  /** Serialise every user-file operation (codes, staging and the sidecars stay consistent). */
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.userQueue.then(fn)
+    this.userQueue = run.catch(() => {})
+    return run
+  }
+
+  /**
+   * A file PDFx does not know: gunzip (bounded), check its table of contents, stage the raw bytes
+   * and ask the renderer to confirm. Nothing reaches the engine before that.
+   */
+  private stageUntrusted(path: string, bytes: Uint8Array): Promise<LangInstallResult> {
+    const dir = this.o.userDir
+    if (!dir || !this.o.validate) return Promise.resolve({ ok: false, error: 'unknown-file' })
+    return this.serial(async (): Promise<LangInstallResult> => {
+      let raw = bytes
+      if (isGzipBytes(bytes)) {
+        try {
+          // Bounded: a "zip bomb" stops at the cap instead of filling memory.
+          raw = new Uint8Array(gunzipSync(bytes, { maxOutputLength: INSTALL_MAX_BYTES }))
+        } catch (e) {
+          const code = (e as { code?: unknown }).code
+          return {
+            ok: false,
+            error: code === 'ERR_BUFFER_TOO_LARGE' ? 'too-large' : 'invalid-file'
+          }
+        }
+        if (raw.byteLength >= INSTALL_MAX_BYTES) return { ok: false, error: 'too-large' }
+      }
+      const problem = checkUntrustedTraineddata(raw)
+      if (problem === 'has-config') return { ok: false, error: 'has-config' }
+      if (problem) return { ok: false, error: 'invalid-file' }
+      const sha = sha256(raw)
+      const code = this.codeFor(sha)
+      // The same file again: already installed under its code.
+      if (this.users.get(code)?.sha256 === sha) return { ok: true, code }
+      const label = userLangLabel(basename(path))
+      const part = join(dir, `${code}.traineddata.${randomUUID()}.part`)
+      let fh: FileHandle | null = null
+      try {
+        await mkdir(dir, { recursive: true })
+        fh = await open(part, 'wx', 0o600)
+        await fh.writeFile(raw)
+        await fh.sync()
+        await fh.close()
+        fh = null
+      } catch {
+        await fh?.close().catch(() => {})
+        await rm(part, { force: true }).catch(() => {})
+        return { ok: false, error: 'disk' }
+      }
+      const token = randomBytes(16).toString('hex')
+      const timer = setTimeout(
+        () => void this.discardUntrusted(token),
+        this.o.confirmMs ?? UNTRUSTED_CONFIRM_MS
+      )
+      ;(timer as { unref?: () => void }).unref?.()
+      this.staged.set(token, { code, part, bytes: raw.byteLength, sha256: sha, label, timer })
+      return {
+        ok: false,
+        error: 'needs-confirmation',
+        token,
+        fileName: label,
+        bytes: raw.byteLength
+      }
+    })
+  }
+
+  /**
+   * A USER_LANG_RE code for a file: "q" + [a-t] + [a-z] + "_" + 4 × [a-z], read off its SHA-256, so
+   * the same file always gets the same code; on the (rare) clash with another installed or staged
+   * file, the next bytes of the hash, then a hash of the hash.
+   */
+  private codeFor(sha: string): string {
+    const taken = new Map<string, string>()
+    for (const [c, u] of this.users) taken.set(c, u.sha256)
+    for (const s of this.staged.values()) taken.set(s.code, s.sha256)
+    let digest = Buffer.from(sha, 'hex')
+    for (;;) {
+      for (let off = 0; off + 6 <= digest.length; off += 6) {
+        const b = digest.subarray(off, off + 6)
+        const letter = (x: number, n = 26): string => String.fromCharCode(97 + (x % n))
+        const code = `q${letter(b[0], 20)}${letter(b[1])}_${[...b.subarray(2, 6)].map((x) => letter(x)).join('')}`
+        const owner = taken.get(code)
+        if (owner === undefined || owner === sha) return code
+      }
+      digest = createHash('sha256').update(digest).digest()
+    }
+  }
+
+  /**
+   * The user confirmed (the renderer showed "PDFx can't verify this file"): try the staged file in
+   * the throwaway validation process, and install it only if it passes.
+   */
+  installUntrusted(token: string): Promise<LangInstallResult> {
+    return this.serial(async (): Promise<LangInstallResult> => {
+      const s = this.staged.get(token)
+      if (!s || !this.o.userDir || !this.o.validate) return { ok: false, error: 'expired' }
+      this.staged.delete(token)
+      clearTimeout(s.timer)
+      const dir = this.o.userDir
+      let verdict: Awaited<ReturnType<ValidateLang>>
+      try {
+        verdict = await this.o.validate({
+          code: s.code,
+          path: s.part,
+          bytes: s.bytes,
+          sha256: s.sha256
+        })
+      } catch {
+        verdict = { ok: false, reason: 'crashed' }
+      }
+      if (!verdict.ok) {
+        await rm(s.part, { force: true }).catch(() => {})
+        this.o.log?.(`ocr: an unverified language file failed its trial (${verdict.reason})`)
+        return { ok: false, error: 'invalid-file' }
+      }
+      const final = join(dir, `${s.code}.traineddata`)
+      const sidecar: UserSidecar = {
+        label: s.label,
+        bytes: s.bytes,
+        sha256: s.sha256,
+        installedAt: new Date((this.o.now ?? Date.now)()).toISOString()
+      }
+      try {
+        await rename(s.part, final)
+        await writeFile(join(dir, `${s.code}.json`), JSON.stringify(sidecar), { mode: 0o600 })
+      } catch {
+        await rm(s.part, { force: true }).catch(() => {})
+        await rm(final, { force: true }).catch(() => {})
+        return { ok: false, error: 'disk' }
+      }
+      this.users.set(s.code, { path: final, bytes: s.bytes, sha256: s.sha256, label: s.label })
+      this.notifyInstalled()
+      this.o.onProgress?.({ code: s.code, received: 0, total: 0, done: true })
+      return { ok: true, code: s.code }
+    })
+  }
+
+  /** The user declined (or the confirmation expired): the staged copy goes. */
+  discardUntrusted(token: string): Promise<void> {
+    const s = this.staged.get(token)
+    if (!s) return Promise.resolve()
+    this.staged.delete(token)
+    clearTimeout(s.timer)
+    return rm(s.part, { force: true }).catch(() => {})
+  }
+
+  /** Remove one of the user's own files (and tell the utility process: it is no longer offered). */
+  removeUser(code: string): Promise<boolean> {
+    if (!isUserLang(code) || !this.o.userDir) return Promise.resolve(false)
+    const dir = this.o.userDir
+    return this.serial(async () => {
+      if (!this.users.has(code)) return false
+      this.users.delete(code)
+      await rm(join(dir, `${code}.json`), { force: true }).catch(() => {})
+      await rm(join(dir, `${code}.traineddata`), { force: true }).catch(() => {})
+      this.notifyInstalled()
+      this.o.onProgress?.({ code, received: 0, total: 0, done: true })
+      return true
+    })
+  }
 }
+
+const isGzipBytes = (b: Uint8Array): boolean => b.length >= 2 && b[0] === 0x1f && b[1] === 0x8b

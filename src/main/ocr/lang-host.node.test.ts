@@ -142,9 +142,10 @@ describe('lang-host IPC', () => {
     const f = join(h.userData.current, 'not-a-language.traineddata')
     writeFileSync(f, 'nope')
     h.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [f] })
+    // Not a catalogue file, and not a Tesseract file at all: refused before any confirmation.
     expect(await call(LANG_CHANNELS.installFile, fromApp)).toEqual({
       ok: false,
-      error: 'unknown-file'
+      error: 'invalid-file'
     })
     expect(await call(LANG_CHANNELS.installFile, fromSubframe)).toEqual({
       ok: false,

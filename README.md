@@ -101,9 +101,18 @@ PDFx can recognize the text in scanned pages and photos, so you can find words i
   `@tesseract.js-data` packages). The file is checked against a size and SHA-256 hash built into
   the app, then stored on this computer and used offline after that. **Install from file…** (in
   the picker, and offered when a download can't finish) installs a `.traineddata` or
-  `.traineddata.gz` file under 100 MB only if it is exactly one of those catalogue files, checked
-  against the same built-in hashes; any other file is refused. An administrator can place the same
-  files in the app's `resources/ocr/tessdata/` folder; they are checked the same way.
+  `.traineddata.gz` file under 100 MB: one of those catalogue files is recognised by the same
+  built-in hashes. **Your own language files** (any other Tesseract LSTM model, for example from
+  `tessdata_best` or `tessdata_fast`) can be installed from the language picker too, after a
+  warning that PDFx can't verify them: only use files from sources you trust. PDFx refuses files
+  that aren't Tesseract LSTM models or that carry their own engine settings (`lang.config`), tests
+  each file in a separate, short-lived process before adding it, keeps it apart from PDFx's own
+  language files, and lists it as **Not verified**, with **Remove**. An administrator can place
+  catalogue files in the app's `resources/ocr/tessdata/` folder; they are checked against the
+  built-in hashes, and other files there are ignored.
+- **Engine.** The text-recognition engine is Tesseract 5.5.5 with Leptonica 1.87.0, compiled to
+  WebAssembly by PDFx from the upstream sources, reproducibly (see
+  [`build/ocr-core/README.md`](build/ocr-core/README.md)).
 - **Licences.** The engine, the libraries linked into it and the language data have their own
   licences. Their texts ship with the app in `resources/licenses/` (Windows:
   `<install folder>\resources\licenses\`; macOS: `PDFx.app/Contents/Resources/licenses/`; Linux

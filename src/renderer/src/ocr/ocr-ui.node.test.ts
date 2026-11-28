@@ -423,14 +423,14 @@ describe('language packs copy (PR9)', () => {
     expect(installErrorCopy({ ok: false, error: 'cancelled' })).toBeNull()
     expect(installErrorCopy({ ok: true, code: 'rus' })).toBeNull()
     expect(installErrorCopy({ ok: false, error: 'unknown-file' })).toBe(
-      'This file isn’t one of the language files PDFx knows. PDFx 1.1.4 only installs its own language files. Each language has its own <code>.traineddata.gz file; when a download can’t finish, PDFx names the file and where to get it.'
+      'This file isn’t one of the language files PDFx knows. Each language has its own <code>.traineddata.gz file; when a download can’t finish, PDFx names the file and where to get it.'
     )
     expect(installErrorCopy({ ok: false, error: 'wrong-type' })).toBe(
       installErrorCopy({ ok: false, error: 'unknown-file' })
     )
     // In a language's prompt, the refusal names the file that language needs.
     expect(installErrorCopy({ ok: false, error: 'unknown-file' }, ell)).toBe(
-      'This file isn’t one of the language files PDFx knows. PDFx 1.1.4 only installs its own language files. Greek needs ell.traineddata.gz, from the address above.'
+      'This file isn’t one of the language files PDFx knows. Greek needs ell.traineddata.gz, from the address above.'
     )
   })
 

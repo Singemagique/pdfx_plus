@@ -53,7 +53,7 @@ export function OcrSummaryPopover({ anchor, docId, onClose }: Props): React.JSX.
         <span className="ocr-summary-page">Page {p.number}</span>
         <span className="ocr-summary-text">{needs ? needsLanguageCopy(missing) : issue.text}</span>
         <span className="ocr-summary-actions">
-          {needs && first && !prompt && (
+          {needs && first && first.origin !== 'user' && !prompt && (
             <button
               className="sign-link"
               onClick={() => setAsking({ key: rowKey, code: first.code })}

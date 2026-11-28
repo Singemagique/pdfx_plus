@@ -1,7 +1,13 @@
 // Language packs (DESIGN.md §3.2.5, PR9): what main tells the renderer about the downloadable
 // languages and how a download or an Install from file… ended. Main owns the catalogue
 // (src/main/ocr/lang-manifest.json), the files and the network; the renderer only ever names a
-// catalogue code, never a path or a URL. DOM-free and Electron-free.
+// language code (or an opaque confirmation token), never a path or a URL. DOM-free and
+// Electron-free.
+//
+// The user's own language files (D6 follow-up): Install from file… of a .traineddata that is not in
+// the catalogue is offered only behind an explicit "PDFx can't verify this file" confirmation; main
+// stages the file, the engine tries it in a throwaway process, and it is installed under a
+// USER_LANG_RE code (protocol.ts), listed apart from the catalogue and labelled "not verified".
 
 /** IPC channels (main ⇄ renderer, `ipcMain.handle` / `webContents.send`). */
 export const LANG_CHANNELS = {
@@ -9,6 +15,12 @@ export const LANG_CHANNELS = {
   download: 'pdfx:ocr-lang-download',
   cancel: 'pdfx:ocr-lang-cancel',
   installFile: 'pdfx:ocr-lang-install-file',
+  /** The user confirmed installing the unverified file a `needs-confirmation` result named. */
+  installUntrusted: 'pdfx:ocr-lang-install-untrusted',
+  /** The user declined it (main deletes the staged copy). */
+  discardUntrusted: 'pdfx:ocr-lang-discard-untrusted',
+  /** Remove one of the user's own language files. */
+  removeUser: 'pdfx:ocr-lang-remove-user',
   /** main → renderer: download progress and list changes. */
   progress: 'pdfx:ocr-lang-progress'
 } as const
@@ -25,8 +37,14 @@ export interface LangPackInfo {
   name: string
   /** Native name ("Русский"). */
   nativeName: string
-  script: LangScript
-  /** The .traineddata.gz download size in bytes. */
+  /** Absent for the user's own files (PDFx does not know what they are). */
+  script?: LangScript
+  /**
+   * catalogue: one of PDFx's languages (bundled hashes); user: the user's own file, installed
+   * behind the "can't verify" confirmation. Absent = catalogue.
+   */
+  origin?: 'catalogue' | 'user'
+  /** The .traineddata.gz download size in bytes (a user file: its size on disk). */
   bytes: number
   /** Where a download comes from ("cdn.jsdelivr.net"): the consent names it. */
   host: string
@@ -78,19 +96,54 @@ export type LangInstallError =
   | 'too-large'
   /** Not .traineddata or .gz. */
   | 'wrong-type'
-  /** Neither its bytes nor its gunzipped bytes match a catalogue entry. */
+  /** Neither its bytes nor its gunzipped bytes match a catalogue entry (kept for older callers). */
   | 'unknown-file'
+  /** The engine's trial refused the file: not a working Tesseract LSTM language file. */
+  | 'invalid-file'
+  /** It carries its own engine settings (an embedded lang.config): refused when unverified. */
+  | 'has-config'
+  /** The confirmation came after the staged copy expired (5 minutes) or was discarded. */
+  | 'expired'
   | 'unreadable'
   | 'disk'
 
 export type LangInstallResult =
   | { ok: true; code: string }
   | { ok: false; error: LangInstallError }
+  /** One of the languages PDFx ships with: nothing to install. */
+  | { ok: false; error: 'bundled'; code: string }
+  /**
+   * Not a file PDFx knows: ask the user (the "can't verify" confirmation), then answer with
+   * `installUntrusted(token)` or `discardUntrusted(token)`. `fileName` is sanitised for display.
+   */
+  | { ok: false; error: 'needs-confirmation'; token: string; fileName: string; bytes: number }
   /** The user closed the file dialog. */
   | { ok: false; error: 'cancelled' }
 
 /** The file a download installs (and the name to look for when getting it by hand). */
 export const langFileName = (code: string): string => `${code}.traineddata.gz`
 
-/** Install from file… refuses anything this size or larger (§3.2.5). */
+/** Install from file… refuses anything this size or larger, gzipped or once gunzipped (§3.2.5). */
 export const INSTALL_MAX_BYTES = 100 * 1024 * 1024
+
+/** A staged unverified file waits this long for the user's answer. */
+export const UNTRUSTED_CONFIRM_MS = 5 * 60_000
+
+/** A user file's label: at most this many characters. */
+export const USER_LABEL_MAX = 40
+
+/**
+ * The display label of a user's language file, from its file name: the .traineddata(.gz) suffix
+ * dropped, and every control, format (bidi overrides and isolates included), line/paragraph
+ * separator, private-use and unassigned character removed, so the name cannot reorder or disguise
+ * the "not verified" badge shown beside it. Whitespace collapsed; at most USER_LABEL_MAX
+ * characters; "Language file" if nothing is left.
+ */
+export function userLangLabel(fileName: string): string {
+  let s = fileName.replace(/\.gz$/i, '').replace(/\.traineddata$/i, '')
+  s = s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}]/gu, '')
+  s = s.replace(/\s+/gu, ' ').trim()
+  const chars = [...s]
+  if (chars.length > USER_LABEL_MAX) s = chars.slice(0, USER_LABEL_MAX - 1).join('') + '…'
+  return s || 'Language file'
+}

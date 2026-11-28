@@ -18,6 +18,9 @@ export interface LangPacksApi {
   download(code: string): Promise<LangDownloadResult>
   cancel(code: string): Promise<void>
   installFromFile(): Promise<LangInstallResult>
+  installUntrusted?(token: string): Promise<LangInstallResult>
+  discardUntrusted?(token: string): Promise<void>
+  removeUser?(code: string): Promise<boolean>
   onProgress(callback: (p: LangProgress) => void): () => void
 }
 
@@ -41,6 +44,12 @@ export interface LangPacksStore {
   cancel(code: string): void
   /** Install from file…: main shows the open dialog and checks the file. */
   installFromFile(): Promise<LangInstallResult>
+  /** The user confirmed the "can't verify" prompt for a `needs-confirmation` token. */
+  installUntrusted(token: string): Promise<LangInstallResult>
+  /** The user declined it. */
+  discardUntrusted(token: string): void
+  /** Remove one of the user's own files. */
+  removeUser(code: string): Promise<boolean>
   /** Put a language's download address on the clipboard (the manual route). False: refused. */
   copyText(text: string): Promise<boolean>
   /** Installed (downloaded, from a file, or provisioned by an admin) catalogue codes. */
@@ -142,6 +151,31 @@ export function createLangPacks(
       }
       if (r.ok) await refresh()
       return r
+    },
+    async installUntrusted(token) {
+      if (!api?.installUntrusted) return { ok: false, error: 'expired' }
+      let r: LangInstallResult
+      try {
+        r = await api.installUntrusted(token)
+      } catch {
+        r = { ok: false, error: 'invalid-file' }
+      }
+      if (r.ok) await refresh()
+      return r
+    },
+    discardUntrusted(token) {
+      void api?.discardUntrusted?.(token).catch(() => {})
+    },
+    async removeUser(code) {
+      if (!api?.removeUser) return false
+      let ok = false
+      try {
+        ok = await api.removeUser(code)
+      } catch {
+        ok = false
+      }
+      await refresh()
+      return ok
     },
     async copyText(text) {
       if (!writeText) return false

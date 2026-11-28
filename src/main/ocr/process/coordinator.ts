@@ -53,12 +53,20 @@
 //         itself stays on, unlike a bundled file failing. A page waits to be recognised while a
 //         language it needs is still being checked, and new data reaches running threads with an
 //         `add-data` message.
+// D6      The user's own language files (USER_LANG_RE codes, main tried each in a throwaway process
+//         before installing it) arrive the same way with a size + SHA-256 record, which replaces the
+//         manifest for them here and in the threads. Every `languages` message is the complete
+//         set: a language that leaves it (the user removed their file) is dropped from the assets
+//         and every thread (`remove-data`), and its queued pages end `needs-language`. While one
+//         is available, each recognize thread is budgeted 3 × its raw size more (its JS copy, its
+//         MEMFS copy and the parsed model; the per-thread figures were measured with 4.0.0_best_int).
 
 import {
   ELECTRON_NET_MEMBERS,
   MAX_INFLIGHT_REPORT,
   OCR_LIMITS,
   OcrError,
+  isUserLang,
   parseMainToOcr,
   parseToOcr,
   parseTriagePage,
@@ -70,7 +78,8 @@ import {
   type PageRequest,
   type PageResult,
   type RecognizeRequest,
-  type TripwireSelfCheck
+  type TripwireSelfCheck,
+  type UserLangRecord
 } from '../../../shared/ocr/protocol'
 import {
   concurrency,
@@ -146,7 +155,11 @@ export interface CoordinatorDeps {
    * One downloaded / installed catalogue language (engine-node.ts `loadLanguage`): its verified
    * bytes and the hash pages carry. Absent: only the bundled languages are ever available.
    */
-  loadLanguage?(lang: string, path: string): Promise<{ data: SharedArrayBuffer; sha256: string }>
+  loadLanguage?(
+    lang: string,
+    path: string,
+    user?: UserLangRecord
+  ): Promise<{ data: SharedArrayBuffer; sha256: string }>
   system(): SystemInfo
   /** This realm's tripwire count. */
   tripwire(): number
@@ -377,6 +390,10 @@ export class Coordinator {
   private availableLangs = new Set<string>()
   /** Catalogue languages main named that are still being checked (PR9). */
   private readonly pendingLangs = new Set<string>()
+  /** Bumped when a language is removed: a check still running for it is then void. */
+  private readonly langGen = new Map<string, number>()
+  /** The user's own files available (or being checked) now, with their records. */
+  private readonly userLangs = new Map<string, UserLangRecord>()
   private port: PortLike | null = null
 
   private readonly sources = new Map<string, Source>()
@@ -540,10 +557,10 @@ export class Coordinator {
         })
       this.pdfiumModule.catch(fatal)
       this.engineModule.catch(fatal)
-      this.addLanguages(extra)
+      this.syncLanguages(extra, msg.init.paths.userData ?? {})
     } else if ('languages' in msg) {
       if (!this.engineModule) throw new OcrError('init', 'no init from main yet')
-      this.addLanguages(msg.languages.tessdata)
+      this.syncLanguages(msg.languages.tessdata, msg.languages.userData ?? {})
     } else if ('port' in msg) {
       const port = ports[0]
       if (!port) throw new OcrError('bad-message', 'port message without a port')
@@ -564,24 +581,80 @@ export class Coordinator {
    * engine assets later threads start with, to every live thread (`add-data`), then into
    * `availableLangs`. Bundled codes, languages already available or being checked are ignored.
    */
-  private addLanguages(tessdata: Record<string, string>): void {
+  private syncLanguages(
+    tessdata: Record<string, string>,
+    userData: Record<string, UserLangRecord>
+  ): void {
+    const gone = [...new Set([...this.availableLangs, ...this.pendingLangs])].filter(
+      (l) => !Object.hasOwn(ENGINE_DATA, l) && !Object.hasOwn(tessdata, l)
+    )
+    if (gone.length > 0) this.removeLanguages(gone)
+    this.addLanguages(tessdata, userData)
+  }
+
+  /** Languages main no longer offers: out of the assets, every thread and the queue. */
+  private removeLanguages(langs: string[]): void {
+    for (const l of langs) {
+      this.availableLangs.delete(l)
+      this.pendingLangs.delete(l)
+      this.userLangs.delete(l)
+      this.langGen.set(l, (this.langGen.get(l) ?? 0) + 1)
+      if (this.engine) {
+        delete this.engine.assets.data[l]
+        delete this.engine.dataHashes[l]
+        if (this.engine.assets.user) delete this.engine.assets.user[l]
+      }
+    }
+    const msg: ToRecognize = { type: 'remove-data', langs }
+    for (const s of this.recognizers) {
+      if (s.dead) continue
+      if (s.ready) s.worker.postMessage(msg)
+      else s.outbox.push({ msg })
+    }
+    this.endMissingLanguages()
+    this.pump()
+  }
+
+  /** The extra per-thread budget the user's own files need while any is available (see top). */
+  private userLangAllowance(): number {
+    let max = 0
+    for (const r of this.userLangs.values()) max = Math.max(max, r.bytes)
+    return 3 * max
+  }
+
+  private addLanguages(
+    tessdata: Record<string, string>,
+    userData: Record<string, UserLangRecord> = {}
+  ): void {
     const engineModule = this.engineModule
     const load = this.deps.loadLanguage
     if (!engineModule || !load) return
     for (const [lang, path] of Object.entries(tessdata)) {
       if (Object.hasOwn(ENGINE_DATA, lang)) continue
       if (this.availableLangs.has(lang) || this.pendingLangs.has(lang)) continue
+      const user = Object.hasOwn(userData, lang) ? userData[lang] : undefined
+      // A user code always comes with its record (the protocol checks); never the manifest's.
+      if (isUserLang(lang) && !user) continue
       this.pendingLangs.add(lang)
+      if (user) this.userLangs.set(lang, user)
+      const gen = this.langGen.get(lang) ?? 0
       engineModule
-        .then(async (engine) => ({ engine, loaded: await load(lang, path) }))
+        .then(async (engine) => ({ engine, loaded: await load(lang, path, user) }))
         .then(
           ({ engine, loaded }) =>
             this.guard(() => {
+              // Removed while it was being checked: void.
+              if ((this.langGen.get(lang) ?? 0) !== gen) return
               this.pendingLangs.delete(lang)
               if (this.disposed) return
               engine.assets.data[lang] = loaded.data
               engine.dataHashes[lang] = loaded.sha256
-              const msg: ToRecognize = { type: 'add-data', data: { [lang]: loaded.data } }
+              if (user) engine.assets.user = { ...engine.assets.user, [lang]: user }
+              const msg: ToRecognize = {
+                type: 'add-data',
+                data: { [lang]: loaded.data },
+                ...(user ? { user: { [lang]: user } } : {})
+              }
               for (const s of this.recognizers) {
                 if (s.dead) continue
                 if (s.ready) s.worker.postMessage(msg)
@@ -592,7 +665,9 @@ export class Coordinator {
             }, false),
           () =>
             this.guard(() => {
+              if ((this.langGen.get(lang) ?? 0) !== gen) return
               this.pendingLangs.delete(lang)
+              this.userLangs.delete(lang)
               if (this.disposed) return
               this.endMissingLanguages()
               this.pump()
@@ -1111,7 +1186,9 @@ export class Coordinator {
   // Scheduling.
 
   private concurrency(): number {
-    return concurrency(this.deps.system(), this.limits, this.b, this.localDivisor)
+    const extra = this.userLangAllowance()
+    const b = extra > 0 ? { ...this.b, perWorker: this.b.perWorker + extra } : this.b
+    return concurrency(this.deps.system(), this.limits, b, this.localDivisor)
   }
 
   private rank(t: Task): [number, number, number] {
