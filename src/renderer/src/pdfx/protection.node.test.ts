@@ -391,7 +391,7 @@ describe('the export gate', () => {
         { protection: prot(RIGHT.modify | RIGHT.extract) }
       ])
     ).toBe(RIGHT.modify | RIGHT.access)
-    expect(outputRights([{ protection: prot(ALL_RIGHTS, false) }])).toBe(RIGHT.access & 0)
+    expect(outputRights([{ protection: prot(ALL_RIGHTS, false) }])).toBe(0) // keeps nothing
   })
 
   it('the saved note and the open notice', () => {

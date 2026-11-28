@@ -303,12 +303,6 @@ export function deniedItems(rights: number): string[] {
   return denied
 }
 
-/** The restrictions `rights` imposes, in words ("printing, copying text and changes"). */
-export function deniedList(rights: number): string {
-  const d = deniedItems(rights)
-  return d.length < 2 ? d.join('') : `${d.slice(0, -1).join(', ')} and ${d[d.length - 1]}`
-}
-
 /** The refusal copy for page `n` (1-based, in its document `name`) that needs `need`. */
 function needMessage(name: string, p: SourceProtection, need: PageNeed, n: number): string {
   if (!p.readable) return `“${name}” is protected, and PDFx couldn’t prepare it for export.`
