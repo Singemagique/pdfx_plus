@@ -22,20 +22,25 @@ interface Block {
 
 /**
  * Pool-adjacent-violators over samples sorted by confidence: the least-squares non-decreasing
- * fit. Equal confidences are pooled first (a step function cannot split them).
+ * fit. Equal confidences are pooled first, all of them, before any block is merged: a step function
+ * cannot split them, and merging halfway through a tie moved the block's x, so the rest of the tie
+ * started a new block and the fit depended on the order the samples came in.
  */
 export function isotonicBlocks(samples: readonly LabelledConf[]): Block[] {
   const sorted = [...samples].filter((s) => Number.isFinite(s.conf)).sort((a, b) => a.conf - b.conf)
-  const blocks: Block[] = []
+  // Sums, not running means: whole weights add up exactly, in any order.
+  const ties: { x: number; correct: number; w: number }[] = []
   for (const s of sorted) {
     const w = s.weight ?? 1
     if (!(w > 0)) continue
-    const v = s.correct ? 1 : 0
-    const last = blocks[blocks.length - 1]
-    if (last && last.x === s.conf) {
-      last.p = (last.p * last.w + v * w) / (last.w + w)
-      last.w += w
-    } else blocks.push({ x: s.conf, p: v, w })
+    let tie = ties[ties.length - 1]
+    if (!tie || tie.x !== s.conf) ties.push((tie = { x: s.conf, correct: 0, w: 0 }))
+    if (s.correct) tie.correct += w
+    tie.w += w
+  }
+  const blocks: Block[] = []
+  for (const t of ties) {
+    blocks.push({ x: t.x, p: t.correct / t.w, w: t.w })
     // Merge backwards while the order is violated.
     while (blocks.length > 1 && blocks[blocks.length - 2].p > blocks[blocks.length - 1].p) {
       const b = blocks.pop()!
