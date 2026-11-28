@@ -9,8 +9,8 @@ import {
 import type { ImportedMirror } from '../pdfx/mirror'
 import type { IntegrityComparison } from '../pdfx/canonicalize'
 import { dedupeNames } from './names'
-import { openNotice } from '../pdfx/protection'
-import type { DocEntry } from '../types'
+import { incomingNotice } from '../pdfx/protection'
+import type { DocEntry, PageEntry } from '../types'
 import { applyExternalDrop } from './external-drop'
 import type { Collection } from './useCollection'
 import type { DropTarget } from '../canvas/layout'
@@ -50,16 +50,10 @@ export async function tamperGate(
 }
 
 /**
- * The first open notice of a protected document among `docs` (pdfx/protection.ts `openNotice`),
- * or null: said when it opens, so its restrictions are known before anyone edits it.
+ * The open notice of the protected documents among `docs` (pdfx/protection.ts `incomingNotice`),
+ * or null: said when they open, so their restrictions are known before anyone edits them.
  */
-export function protectedNotice(docs: readonly DocEntry[]): string | null {
-  for (const d of docs) {
-    const notice = openNotice(d.name, d.pages[0]?.source.protection)
-    if (notice) return notice
-  }
-  return null
-}
+export const protectedNotice = (docs: readonly DocEntry[]): string | null => incomingNotice(docs)
 
 /** `tamperGate` bound to the real dialog. */
 const gate = (
@@ -83,7 +77,7 @@ export function useImport(
       const failed: string[] = []
       /** Why the protected ones failed (a password is needed, …), by file name. */
       const why = new Map<string, string>()
-      let notice: string | null = null
+      const opened: DocEntry[] = []
       for (const file of files) {
         try {
           const conv = findConverter(file.name, file.data)
@@ -95,7 +89,7 @@ export function useImport(
           const decision = await gate(mirror, integrity)
           if (decision === 'cancel') continue // Cancel → don't open this file at all
           setDocs((prev) => [...prev, ...dedupeNames(prev, entries)])
-          notice ??= protectedNotice(entries)
+          opened.push(...entries)
           if (decision === 'load' && mirror) loadEditState(mirror)
         } catch (error) {
           console.error(`Failed to import ${file.name}`, error)
@@ -105,6 +99,7 @@ export function useImport(
         }
       }
       setBusy(false)
+      const notice = protectedNotice(opened)
       if (failed.length === 1 && why.has(failed[0]))
         flash(`Could not open ${failed[0]}: ${why.get(failed[0])}`)
       else if (failed.length > 0)
@@ -136,7 +131,11 @@ export function useImport(
       try {
         const reference = doc.pages[doc.pages.length - 1]
         const ref = reference ? { width: reference.width, height: reference.height } : undefined
-        appendPagesToDoc(docId, await loadIncomingPages(files, ref))
+        const pages = await loadIncomingPages(files, ref)
+        appendPagesToDoc(docId, pages)
+        // Pages of a protected PDF in the user's own document: said now, not first at export.
+        const notice = incomingNotice([], pages)
+        if (notice) flash(notice)
       } catch (error) {
         console.error('Add page failed', error)
         flash(withProtectionFailure('Could not add pages', error))
@@ -156,12 +155,23 @@ export function useImport(
       }
       setBusy(true)
       try {
+        // What the drop places, for the open notice (addFiles, when it routes there, says its own).
+        const placedDocs: DocEntry[] = []
+        const placedPages: PageEntry[] = []
         const dropped = await applyExternalDrop(files, target, {
           docs: docsRef.current,
           addFiles,
-          insertPagesIntoDoc,
-          spliceDocsAfter
+          insertPagesIntoDoc: (docId, index, entries) => {
+            placedPages.push(...entries)
+            insertPagesIntoDoc(docId, index, entries)
+          },
+          spliceDocsAfter: (anchor, newDocs) => {
+            placedDocs.push(...newDocs)
+            spliceDocsAfter(anchor, newDocs)
+          }
         })
+        const notice = incomingNotice(placedDocs, placedPages)
+        if (notice) flash(notice)
         // Load the saved edits carried by any dropped .pdfx (the pages are already placed, so a
         // tamper "cancel" here just skips the edits rather than removing the pages).
         for (const { mirror, integrity } of dropped) {

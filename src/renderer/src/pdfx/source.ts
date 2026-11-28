@@ -24,6 +24,8 @@ export interface ExportPageRef {
   bytes: Uint8Array
   pageIndex: number
   protection?: SourceProtection
+  /** PdfSource.plaintext: build.ts may copy it even when pdf-lib takes it for encrypted. */
+  plaintext?: true
 }
 
 // A crafted PDF can advertise an enormous page count (or a shared/cyclic page tree)
@@ -84,18 +86,19 @@ async function openPdf(bytes: Uint8Array): Promise<Pdf> {
 }
 
 /**
- * The /Encrypt /Filter pdf.js read (its own parse, so a name in #-escapes is caught too), or null
- * when the file is not encrypted. A file whose metadata pdf.js cannot read counts as not
- * encrypted here; pdf-lib then refuses it at export if it is (build.ts), so ciphertext never
- * reaches an output either way.
+ * The /Encrypt /Filter pdf.js read (its own parse, so a name in #-escapes is caught too), null
+ * when pdf.js decrypts nothing (no /Encrypt in the newest trailer), or undefined when pdf.js could
+ * not read the metadata. Undefined counts as not encrypted here, but not as `plaintext`: pdf-lib
+ * then refuses it at export if it takes it for encrypted (build.ts), so ciphertext never reaches
+ * an output either way.
  */
-async function encryptFilter(pdf: Pdf): Promise<string | null> {
+async function encryptFilter(pdf: Pdf): Promise<string | null | undefined> {
   try {
     const { info } = await pdf.getMetadata()
     const f = (info as { EncryptFilterName?: unknown } | null)?.EncryptFilterName
     return typeof f === 'string' ? f : null
   } catch {
-    return null
+    return undefined
   }
 }
 
@@ -121,6 +124,7 @@ async function unlockSource(
     return viewOnly
   }
   if (plain.numPages !== pdf.numPages || (await encryptFilter(plain)) !== null) {
+    // (undefined, unreadable metadata, is not trusted either.)
     await release(plain)
     return viewOnly
   }
@@ -147,22 +151,29 @@ async function release(pdf: Pdf): Promise<void> {
   }
 }
 
-export async function loadSource(bytes: Uint8Array): Promise<LoadedSource> {
+/**
+ * Open `bytes` as a source. `name` (the file's name without its extension) is kept on the
+ * protection of an encrypted one, for the messages that name it.
+ */
+export async function loadSource(bytes: Uint8Array, name?: string): Promise<LoadedSource> {
   let pdf = await openPdf(bytes)
   if (pdf.numPages > MAX_PAGES) {
     throw new Error(`PDF declares ${pdf.numPages} pages; refusing to load more than ${MAX_PAGES}`)
   }
   let data = bytes
   let protection: SourceProtection | undefined
+  const filter = await encryptFilter(pdf)
   // Encrypted (owner password only, or pdf.js would not have opened it): decrypt it once, here.
-  if ((await encryptFilter(pdf)) !== null) {
+  if (typeof filter === 'string') {
     const unlocked = await unlockSource(bytes, pdf)
     pdf = unlocked.pdf
     data = unlocked.bytes
     protection = unlocked.protection
+    if (name) protection.fileName = name
   }
   const source: PdfSource = { id: crypto.randomUUID(), bytes: data, pdf }
   if (protection) source.protection = protection
+  else if (filter === null) source.plaintext = true
   if (await madeFromImage(bytes, pdf)) source.origin = 'image'
   const sizes: PageSize[] = []
   for (let i = 1; i <= pdf.numPages; i++) {
@@ -230,7 +241,7 @@ async function checkIntegrity(
 }
 
 export async function importIntoDocs(filename: string, bytes: Uint8Array): Promise<ImportResult> {
-  const { source, sizes } = await loadSource(bytes)
+  const { source, sizes } = await loadSource(bytes, stripExtension(filename))
   const manifest = await readManifest(source.pdf)
   const docs = partitionPages(manifest, source.pdf.numPages, stripExtension(filename)).map(
     (part) => ({
@@ -255,6 +266,7 @@ export const toExportPage = (page: PageEntry): ExportPageRef => {
     pageIndex: page.pageIndex
   }
   if (page.source.protection) ref.protection = page.source.protection
+  else if (page.source.plaintext) ref.plaintext = true
   return ref
 }
 
@@ -266,7 +278,10 @@ export async function loadIncomingPages(
   for (const file of files) {
     const conv = findConverter(file.name, file.data)
     const bytes = conv ? await conv.toPdf(file.name, file.data, reference, file.path) : file.data
-    const { source, sizes } = await loadSource(bytes)
+    const { source, sizes } = await loadSource(
+      bytes,
+      stripExtension(conv ? conv.rename(file.name) : file.name)
+    )
     entries.push(
       ...pagesFromSource(
         source,

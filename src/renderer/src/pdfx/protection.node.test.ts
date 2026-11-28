@@ -24,6 +24,11 @@ import {
   ProtectedSourceError,
   restrictionNote,
   unlockOwnerProtected,
+  unlockAndCheck,
+  pageList,
+  incomingNotice,
+  canCopyText,
+  pdfLibSeesEncryption,
   type SourceProtection
 } from './protection'
 import type { EditLayer } from './build'
@@ -46,6 +51,7 @@ import {
   cipherWindowsFound,
   encryptedDoc,
   holdsText,
+  staleEncryptDoc,
   writePdf,
   type Revision
 } from '../../../shared/test-utils/standard-security'
@@ -64,7 +70,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   vi.mocked(unlockInWorker).mockReset()
-  vi.mocked(unlockInWorker).mockImplementation(async (b) => unlockOwnerProtected(pdfium, b))
+  vi.mocked(unlockInWorker).mockImplementation(async (b) => unlockAndCheck(pdfium, b))
 })
 
 interface PdfjsView {
@@ -219,8 +225,9 @@ describe('unlockOwnerProtected: every cipher, both layouts', () => {
     save.mockRestore()
   })
 
-  it('fails closed when the rewrite does not come out decrypted', () => {
-    // A module whose "remove security" save keeps the security handler (flags 3 → 2).
+  it('fails closed when the rewrite still has /Encrypt in its trailer', () => {
+    // A module whose "remove security" save keeps the security handler (flags 3 → 2): the trailer
+    // check in neutralizeStaleXRefStreams refuses it before PDFium is asked again.
     const keeps = new Proxy(pdfium, {
       get: (t, k) =>
         k === 'FPDF_SaveAsCopy'
@@ -231,6 +238,74 @@ describe('unlockOwnerProtected: every cipher, both layouts', () => {
       ok: false,
       reason: 'verify'
     })
+  })
+
+  /** `pdfium` with export `name` answering `second(real)` from its second call on. */
+  function secondCall(name: string, second: (real: number) => number): PdfiumModule {
+    let calls = 0
+    return new Proxy(pdfium, {
+      get: (t, k) =>
+        k === name
+          ? (d: number) => {
+              const real = (t as unknown as Record<string, (d: number) => number>)[name](d)
+              return ++calls === 1 ? real : second(real)
+            }
+          : Reflect.get(t, k)
+    }) as unknown as PdfiumModule
+  }
+
+  it('fails closed when PDFium still sees a security handler on the rewrite', () => {
+    const blind = secondCall('FPDF_GetSecurityHandlerRevision', () => 6)
+    expect(unlockOwnerProtected(blind, encryptedDoc(6, { P: P_ALL }).bytes)).toEqual({
+      ok: false,
+      reason: 'verify'
+    })
+  })
+
+  it('fails closed when the rewrite has another page count', () => {
+    const more = secondCall('FPDF_GetPageCount', (n) => n + 1)
+    expect(unlockOwnerProtected(more, encryptedDoc(3, { P: P_ALL }).bytes)).toEqual({
+      ok: false,
+      reason: 'verify'
+    })
+  })
+})
+
+describe('the rewrite pdf-lib reads (neutralizeStaleXRefStreams, unlockAndCheck)', () => {
+  // PDFium writes dictionary keys sorted, so in the orphaned cross-reference stream a long key
+  // before /Type (a long /Index in a file updated many times; /Pad here) pushes /Type far from the
+  // object's start. Before 1.1.5's fix the scan read 4 KiB per object, missed /Type /XRef, left
+  // /Encrypt in place, and pdf-lib took the decrypted file for encrypted: every export of it
+  // failed late, after the save dialog ("the source PDF is still encrypted").
+  it.each(REVISIONS)('R%i: a cross-reference dictionary longer than 4 KiB', async (R) => {
+    const f = encryptedDoc(R, { layout: 'objstm', P: P_ALL, xrefExtra: `/Pad [${'0 '.repeat(3000)}]` }) // prettier-ignore
+    const r = unlockOwnerProtected(pdfium, f.bytes)
+    if (!r.ok) throw new Error(`unlock failed: ${r.reason}`)
+    expect(await pdfLibSeesEncryption(r.bytes)).toBe(false)
+    expect(await unencrypted(r.bytes)).toBe(true)
+    expect((await pdfjsView(r.bytes)).text).toEqual(f.text)
+  })
+
+  it('anything the scan still misses fails closed at open (view-only), never late at export', async () => {
+    // A name holding "stream" before /Type ends the scan of that dictionary early: the stale
+    // /Encrypt stays, PDFium is satisfied, and only pdf-lib's view catches it.
+    const f = encryptedDoc(6, { layout: 'objstm', P: P_ALL, xrefExtra: '/Pad /stream' })
+    const r = unlockOwnerProtected(pdfium, f.bytes)
+    expect(r.ok).toBe(true)
+    expect(r.ok && (await pdfLibSeesEncryption(r.bytes))).toBe(true)
+    expect(await unlockAndCheck(pdfium, f.bytes)).toEqual({ ok: false, reason: 'verify' })
+    const { source } = await loadSource(f.bytes, 'Odd')
+    expect(source.protection).toMatchObject({ readable: false, fileName: 'Odd' })
+    expect(openNotice('Odd', source.protection)).toBe(
+      '“Odd” is protected: PDFx can show it but not export it.'
+    )
+    await source.pdf.destroy()
+  })
+
+  it('pdfLibSeesEncryption: false for a plain file and for bytes pdf-lib cannot parse', async () => {
+    expect(await pdfLibSeesEncryption(encryptedDoc(0).bytes)).toBe(false)
+    expect(await pdfLibSeesEncryption(encryptedDoc(6).bytes)).toBe(true)
+    expect(await pdfLibSeesEncryption(new TextEncoder().encode('not a pdf'))).toBe(false)
   })
 })
 
@@ -449,6 +524,130 @@ describe('the export gate', () => {
     for (const kind of KINDS)
       expect(exportRefusal([docWith('A')], EDITS.ocrLayer('A'), kind)).toBeNull()
   })
+
+  /** Document `name`: its own two pages (source `name`), then `from`'s pages (Add pages). */
+  function withAdded(name: string, from: DocEntry): DocEntry {
+    const own = docWith(name).pages[0]
+    const mine = [own, { ...own, id: `${name}-p2`, pageIndex: 1 }]
+    const added = [from.pages[0], { ...from.pages[0], id: `${from.name}-p2`, pageIndex: 1 }]
+    return { id: name, name, pages: [...mine, ...added] }
+  }
+  /** A protected file (source id 'P') opened as document `fileName`. */
+  const protectedFile = (fileName: string | undefined, rights: number): DocEntry => ({
+    ...docWith('P', { ...prot(rights), ...(fileName ? { fileName } : {}) }),
+    name: fileName ?? 'P'
+  })
+
+  it('pages added from a protected PDF: the refusal names their pages and their file', () => {
+    // Before: “Mine” is protected: … (about the user's own document, with no page to remove).
+    const mine = withAdded('Mine', protectedFile('Secret', 0))
+    expect(exportRefusal([mine], undefined, 'pdf')?.message).toBe(
+      'Pages 3–4 of “Mine” come from the protected “Secret”, whose permissions don’t allow copying its pages into a new PDF.'
+    )
+    const ko = (n: number) => makePageKey('P', n)
+    const one = withAdded('Mine', protectedFile(undefined, RIGHT.assemble))
+    const edits = { overlays: new Map([[ko(1), [{ ...overlay('P'), pageKey: ko(1) }]]]) }
+    expect(exportRefusal([one], edits, 'pdf')?.message).toBe(
+      'Page 4 of “Mine” comes from a protected PDF, whose permissions don’t allow changes, so your edits on it can’t be exported.'
+    )
+    const text = withAdded('Mine', protectedFile('Scan', RIGHT.modify))
+    const ocr = {
+      overlays: new Map(),
+      ocr: new Map([
+        [ko(0), OCR_PAGE],
+        [ko(1), OCR_PAGE]
+      ])
+    }
+    expect(exportRefusal([text], ocr, 'pdf')?.message).toBe(
+      'Pages 3–4 of “Mine” come from the protected “Scan”, whose permissions don’t allow copying its text, so the recognized text on them can’t be exported. Turn off Include Recognized Text When Exporting to export the page without it.'
+    )
+    const odd = withAdded('Mine', protectedFile('Odd', ALL_RIGHTS))
+    odd.pages[2].source.protection!.readable = false
+    expect(exportRefusal([odd], undefined, 'zip')?.message).toBe(
+      'Pages 3–4 of “Mine” come from the protected “Odd”, which PDFx couldn’t prepare for export.'
+    )
+  })
+
+  it('a document of one protected source lists every refused page', () => {
+    const doc = withAdded('C', protectedFile('C', RIGHT.assemble))
+    doc.pages = doc.pages.slice(2) // only C's pages
+    const ko = (n: number) => makePageKey('P', n)
+    const edits = {
+      overlays: new Map([
+        [ko(0), [{ ...overlay('P'), pageKey: ko(0) }]],
+        [ko(1), [{ ...overlay('P'), pageKey: ko(1) }]]
+      ])
+    }
+    expect(exportRefusal([doc], edits, 'pdf')?.message).toBe(
+      '“C” is protected: its permissions don’t allow changes, so your edits on pages 1–2 can’t be exported.'
+    )
+  })
+
+  it('.pdfx: a document mixing protected and other pages says to move them', () => {
+    const mine = withAdded('Mine', protectedFile('Secret', RIGHT.modify | RIGHT.assemble))
+    // Saving “Mine” alone is refused the same way, so "save it as a .pdfx of its own" was wrong.
+    expect(exportRefusal([mine], undefined, 'pdfx')?.message).toBe(
+      '“Mine” has pages from the protected “Secret” mixed with other pages: export it as PDF or ZIP, or move those pages into a document of their own.'
+    )
+    expect(exportRefusal([mine], undefined, 'pdf')).toBeNull()
+  })
+
+  it('pageList', () => {
+    expect(pageList([3])).toBe('page 3')
+    expect(pageList([4, 3, 3])).toBe('pages 3–4')
+    expect(pageList([1, 3, 4, 5, 9])).toBe('pages 1, 3–5, 9')
+    expect(pageList([1, 3, 5, 7, 9, 11, 13])).toBe('pages 1, 3, 5, 7, 9 and others')
+  })
+
+  it('the saved note names the protected file, and counts the other ZIP entries', () => {
+    const mine = withAdded('Mine', protectedFile('Secret', RIGHT.modify | RIGHT.assemble))
+    expect(restrictionNote([mine], 'pdf')).toMatch(/^ · keeps the restrictions of “Secret” \(/)
+    // Two entries restricted differently: the first entry's own list, and the other counted.
+    const a = docWith('A', prot(ALL_RIGHTS & ~RIGHT.print))
+    const b = docWith('B', prot(ALL_RIGHTS & ~RIGHT.extract))
+    expect(restrictionNote([docWith('Plain'), a, b], 'zip')).toBe(
+      ' · keeps the restrictions of “A” (no printing); 1 more ZIP entry keeps restrictions too'
+    )
+    expect(restrictionNote([docWith('Plain'), a, b], 'pdf')).toBe(
+      ' · keeps the restrictions of “A” and 1 more (no printing, no copying text)'
+    )
+  })
+
+  it('isUnrestricted: everything but extraction for accessibility is unrestricted', () => {
+    expect(isUnrestricted(prot(ALL_RIGHTS & ~RIGHT.access))).toBe(true)
+    expect(openNotice('A', prot(ALL_RIGHTS & ~RIGHT.access))).toBeNull()
+  })
+
+  it('canCopyText: "extract" on a decrypted source', () => {
+    expect(canCopyText(undefined)).toBe(true)
+    expect(canCopyText(prot(RIGHT.extract))).toBe(true)
+    expect(canCopyText(prot(ALL_RIGHTS & ~RIGHT.extract))).toBe(false)
+    expect(canCopyText(prot(ALL_RIGHTS, false))).toBe(false)
+  })
+})
+
+describe('incomingNotice (open, Add pages, paste, drop)', () => {
+  it('one notice per protected source; the others counted', () => {
+    const a = docWith('A', prot(RIGHT.assemble))
+    const b = docWith('B', prot(RIGHT.modify | RIGHT.assemble))
+    expect(incomingNotice([docWith('Plain'), a, b])).toBe(
+      '“A” is protected: its pages can be exported and reordered, but not changed. · and 1 more protected document'
+    )
+    // A .pdfx split into documents is one source: one notice.
+    const split = { ...a, id: 'A2', name: 'A part 2' }
+    expect(incomingNotice([a, split])).toBe(
+      '“A” is protected: its pages can be exported and reordered, but not changed.'
+    )
+    expect(incomingNotice([docWith('Plain'), docWith('Full', prot(ALL_RIGHTS))])).toBeNull()
+  })
+
+  it('pages added into a document are named by their protected file', () => {
+    const added = docWith('x', { ...prot(RIGHT.print), fileName: 'Secret' }).pages
+    expect(incomingNotice([], added)).toBe(
+      '“Secret” is protected: its permissions don’t allow changes or copying its pages.'
+    )
+    expect(incomingNotice([], docWith('y').pages)).toBeNull()
+  })
 })
 
 describe('loadSource decrypts an owner-password source once, at open', () => {
@@ -493,9 +692,29 @@ describe('loadSource decrypts an owner-password source once, at open', () => {
   })
 
   it('an unencrypted file is never unlocked and carries no protection', async () => {
-    const { source } = await loadSource(encryptedDoc(0).bytes)
+    const { source } = await loadSource(encryptedDoc(0).bytes, 'Plain')
     expect(unlockInWorker).not.toHaveBeenCalled()
     expect(source.protection).toBeUndefined()
+    expect(source.plaintext).toBe(true) // pdf.js read it and decrypts nothing
+    await source.pdf.destroy()
+  })
+
+  it('keeps the protected file’s name on its protection', async () => {
+    const { source } = await loadSource(encryptedDoc(6, { P: P_NONE }).bytes, 'Secret')
+    expect(source.protection).toMatchObject({ readable: true, fileName: 'Secret' })
+    expect(source.plaintext).toBeUndefined()
+    await source.pdf.destroy()
+  })
+
+  it('an older trailer’s /Encrypt (an appended "remove security" update) is plaintext', async () => {
+    const f = staleEncryptDoc()
+    // pdf.js reads the newest trailer only; pdf-lib takes /Encrypt from any trailer it parses.
+    expect((await pdfjsView(f.bytes)).filter).toBeNull()
+    expect(await pdfLibSeesEncryption(f.bytes)).toBe(true)
+    const { source } = await loadSource(f.bytes)
+    expect(unlockInWorker).not.toHaveBeenCalled()
+    expect(source.protection).toBeUndefined()
+    expect(source.plaintext).toBe(true)
     await source.pdf.destroy()
   })
 

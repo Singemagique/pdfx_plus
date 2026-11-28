@@ -595,7 +595,7 @@ async function copyExportPages(
     const page = pages[slot]
     if (sources.has(page.sourceKey)) continue
     try {
-      sources.set(page.sourceKey, await loadPlain(page.bytes))
+      sources.set(page.sourceKey, await loadPlain(page.bytes, page.plaintext && !page.protection))
     } catch (e) {
       throw pageError(slot + 1, page, e)
     }
@@ -648,15 +648,22 @@ async function copyExportPages(
  * `ignoreEncryption` it used to load the still-encrypted streams and copyPages wrote them into the
  * unencrypted output (pages with no readable content). Encrypted sources are decrypted when they
  * are opened (protection.ts), so bytes that are still encrypted here are refused, never copied.
+ *
+ * Except a `plaintext` source (PdfSource.plaintext): pdf.js decrypts nothing in it, because only an
+ * OLDER trailer says /Encrypt (an update appended by a "remove security" tool), and pdf-lib's
+ * sticky trailer is all that calls it encrypted. Its bytes are what the viewer shows, so it is
+ * copied as it is, as 1.1.4 did.
  */
-async function loadPlain(bytes: Uint8Array): Promise<PDFDocument> {
+async function loadPlain(bytes: Uint8Array, plaintext?: boolean): Promise<PDFDocument> {
   try {
     return await PDFDocument.load(bytes)
   } catch (e) {
     // pdf-lib's EncryptedPDFError (thrown before the catalog is read, so for every layout). Its
     // ES5 build breaks `instanceof` on Error subclasses, hence the message.
-    if (e instanceof Error && /is encrypted/.test(e.message))
+    if (e instanceof Error && /is encrypted/.test(e.message)) {
+      if (plaintext) return await PDFDocument.load(bytes, { ignoreEncryption: true })
       throw new ProtectedSourceError('the source PDF is still encrypted, so it cannot be exported')
+    }
     throw e
   }
 }
@@ -709,7 +716,10 @@ async function stripMergedOcr(
     try {
       const pdfium = typeof strip.pdfium === 'function' ? await strip.pdfium() : strip.pdfium
       const { bytes } = stripOcrText(pdfium, pages[slot].bytes, merged)
-      sources.set(sourceKey, await loadPlain(bytes))
+      sources.set(
+        sourceKey,
+        await loadPlain(bytes, pages[slot].plaintext && !pages[slot].protection)
+      )
     } catch (e) {
       throw pageError(slot + 1, pages[slot], e)
     }

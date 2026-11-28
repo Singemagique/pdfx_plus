@@ -7,6 +7,7 @@ import {
   pagesFromSource,
   withProtectionFailure
 } from '../pdfx/source'
+import { incomingNotice } from '../pdfx/protection'
 import { dedupeNames } from './names'
 import { findSelectedTarget } from './selection'
 import type { Collection } from './useCollection'
@@ -35,6 +36,9 @@ export function usePaste(
           height: reference.height
         })
         insertPagesAfter(target, entries)
+        // Pages of a protected PDF in the user's own document: said now, not first at export.
+        const notice = incomingNotice([], entries)
+        if (notice) flash(notice)
       } catch (error) {
         console.error('Paste failed', error)
         flash(withProtectionFailure('Could not paste', error))

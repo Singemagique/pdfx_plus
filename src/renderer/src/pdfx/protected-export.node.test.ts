@@ -14,7 +14,7 @@ import 'pdfjs-dist/legacy/build/pdf.worker.mjs'
 import { buildPdf, buildPdfx, type EditLayer } from './build'
 import { integrityOf } from './canonicalize'
 import { readManifest, type ExportPage } from './format'
-import { ALL_RIGHTS, RIGHT, unlockOwnerProtected } from './protection'
+import { ALL_RIGHTS, RIGHT, unlockAndCheck, unlockOwnerProtected } from './protection'
 import { encryptPdf, permissionWord } from './encrypt'
 import { withOcrLayer } from './ocr-export'
 import { handPage } from './test-utils/ocr-layer'
@@ -35,6 +35,7 @@ import {
   cipherWindowsFound,
   encryptedDoc,
   holdsText,
+  staleEncryptDoc,
   type EncryptedFixture,
   type Revision
 } from '../../../shared/test-utils/standard-security'
@@ -54,7 +55,7 @@ beforeAll(async () => {
 })
 
 beforeEach(() => {
-  vi.mocked(unlockInWorker).mockImplementation(async (b) => unlockOwnerProtected(pdfium, b))
+  vi.mocked(unlockInWorker).mockImplementation(async (b) => unlockAndCheck(pdfium, b))
 })
 
 const LAYOUTS = ['classic', 'objstm'] as const
@@ -199,6 +200,34 @@ describe('a fully permitted encrypted source exports through every path', () => 
     const tampered = await importIntoDocs('T.pdfx', await lib.save())
     expect(tampered.integrity).toEqual({ tampered: true, changedPages: [2] })
     await source.pdf.destroy()
+  })
+})
+
+describe('sources pdf-lib alone takes for encrypted', () => {
+  it('an object-stream file with a cross-reference dictionary longer than 4 KiB exports', async () => {
+    // 1.1.5 before the fix: the unlock "succeeded", then every export failed after the save
+    // dialog with "the source PDF is still encrypted" (the stale /Encrypt was not renamed).
+    const f = encryptedDoc(6, { layout: 'objstm', P: P_ALL, xrefExtra: `/Pad [${'0 '.repeat(3000)}]` }) // prettier-ignore
+    const { source } = await loadSource(f.bytes)
+    expect(source.protection?.readable).toBe(true)
+    await expectClean(await buildPdf(exportPages(docOf('Doc', source))), f, f.text)
+    await source.pdf.destroy()
+  })
+
+  it('a plaintext file whose OLDER trailer says /Encrypt exports, as in 1.1.4', async () => {
+    const f = staleEncryptDoc()
+    const { source } = await loadSource(f.bytes)
+    const out = await buildPdf(exportPages(docOf('Doc', source)))
+    expect(await pdfjsTexts(out)).toEqual(f.text)
+    expect((await PDFDocument.load(out)).isEncrypted).toBe(false)
+    // Without the flag pdf.js's reading gives, the same bytes are still refused, never copied.
+    const page: ExportPage = { sourceKey: 's', bytes: f.bytes, pageIndex: 0 }
+    await expect(buildPdf([page])).rejects.toThrow(/still encrypted/)
+    await source.pdf.destroy()
+  })
+
+  it('integrityOf refuses encrypted bytes (a view-only .pdfx is never hashed as ciphertext)', async () => {
+    await expect(integrityOf(encryptedDoc(6).bytes)).rejects.toThrow(/encrypted/)
   })
 })
 

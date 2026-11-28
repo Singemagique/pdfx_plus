@@ -148,6 +148,8 @@ export interface ExportPage {
   pageIndex: number
   /** The source's protection (PdfSource.protection): the build refuses what it does not allow. */
   protection?: SourceProtection
+  /** PdfSource.plaintext: copied as it is even when pdf-lib takes it for encrypted (build.ts). */
+  plaintext?: true
 }
 
 export interface ExportDocument {

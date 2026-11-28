@@ -52,7 +52,9 @@ const redactedNote = (n: number): string =>
  */
 const keptOcrNote = (report: BuildReport): string =>
   report.keptProtectedOcr > 0
-    ? ` · recognized text already in ${report.keptProtectedOcr === 1 ? 'a protected page was' : `${report.keptProtectedOcr} protected pages was`} kept (its permissions don’t allow removing it)`
+    ? report.keptProtectedOcr === 1
+      ? ' · recognized text already in a protected page was kept (its permissions don’t allow removing it)'
+      : ` · recognized text already in ${report.keptProtectedOcr} protected pages was kept (their permissions don’t allow removing it)`
     : ''
 
 export function useExport(

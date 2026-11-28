@@ -710,9 +710,42 @@ describe('a protected source is refused before any prompt or dialog', () => {
       await exportCollection('pdf')
     })
     expect(flash).toHaveBeenCalledWith(
-      'Saved untitled.pdf · recognized text already in 2 protected pages was kept (its permissions don’t allow removing it)'
+      'Saved untitled.pdf · recognized text already in 2 protected pages was kept (their permissions don’t allow removing it)'
+    )
+    vi.mocked(buildPdf).mockImplementationOnce(async (_pages, _layer, opts) => {
+      if (opts?.report) opts.report.keptProtectedOcr = 1
+      return new Uint8Array([1])
+    })
+    await act(async () => {
+      await exportCollection('pdf')
+    })
+    expect(flash).toHaveBeenLastCalledWith(
+      'Saved untitled.pdf · recognized text already in a protected page was kept (its permissions don’t allow removing it)'
     )
   })
+
+  it.each(all.filter(([n]) => n !== 'sign'))(
+    '%s: recognized text on a page whose permissions do not allow copying text is refused before the build',
+    async (_n, run) => {
+      // "Modify" only: the page itself may be exported (the first two gates pass), but the OCR
+      // snapshot adds a text layer, which also needs "extract": the third gate must refuse it,
+      // naming the page, before anything is built (the build's own backstop names no document).
+      const flash = vi.fn()
+      const ocr = fakeOcr()
+      const handles = await mountExport(restricted(0x8), layer(), vi.fn(), flash, ocr)
+      await act(async () => {
+        await run(handles)
+      })
+      expect(ocr.snapshotFor).toHaveBeenCalled()
+      expect(flash).toHaveBeenCalledTimes(1)
+      expect(flash.mock.calls[0][0]).toMatch(
+        /^“Contract” is protected: its permissions don’t allow copying its text, so the recognized text on page 1 can’t be exported\./
+      )
+      expect(buildPdf).not.toHaveBeenCalled()
+      expect(buildPdfx).not.toHaveBeenCalled()
+      expect(writeFile).not.toHaveBeenCalled()
+    }
+  )
 
   it('a source with every right granted exports as usual', async () => {
     const flash = vi.fn()

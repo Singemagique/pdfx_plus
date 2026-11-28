@@ -239,6 +239,8 @@ export interface EncryptedDocOptions extends HandlerOptions {
   rotate?: number
   /** 'classic' (default) or 'objstm': objects in an encrypted object stream + an xref stream. */
   layout?: 'classic' | 'objstm'
+  /** 'objstm' only: more keys for the cross-reference stream's dictionary (e.g. a long /Index). */
+  xrefExtra?: string
 }
 
 /** The marker every fixture page and title starts with (the plaintext leak oracle looks for it). */
@@ -381,12 +383,42 @@ export function encryptedDoc(R: Revision | 0, opts: EncryptedDocOptions = {}): E
   const xdata = Buffer.concat(rows)
   parts.push(
     Buffer.from(
-      `${xrefNum} 0 obj\n<< /Type /XRef /Size ${xrefNum + 1} /W [1 4 2] /Root 1 0 R /Info ${infoNum} 0 R /Encrypt ${encNum} 0 R ${id} /Length ${xdata.length} >>\nstream\n`
+      `${xrefNum} 0 obj\n<< /Type /XRef /Size ${xrefNum + 1} /W [1 4 2] /Root 1 0 R /Info ${infoNum} 0 R /Encrypt ${encNum} 0 R ${id}${opts.xrefExtra ? ` ${opts.xrefExtra}` : ''} /Length ${xdata.length} >>\nstream\n`
     ),
     xdata,
     Buffer.from(`\nendstream\nendobj\nstartxref\n${xrefOff}\n%%EOF\n`)
   )
   return { bytes: new Uint8Array(Buffer.concat(parts)), cipher, text, title }
+}
+
+/**
+ * A plaintext document "unprotected" by an appended update, as some "remove security" tools
+ * write it: the original section, then an update whose trailer adds an /Encrypt dictionary
+ * (R3), then a newest update whose trailer has none. pdf.js reads only the newest trailer, so it
+ * decrypts nothing and shows the plaintext; pdf-lib takes /Encrypt from any trailer it parses.
+ */
+export function staleEncryptDoc(): EncryptedFixture {
+  const base = encryptedDoc(0)
+  const head = Buffer.from(base.bytes)
+  const tail = head.toString('latin1')
+  const size = Number(/\/Size (\d+)/.exec(tail)![1])
+  const info = Number(/\/Info (\d+) 0 R/.exec(tail)![1])
+  const prev = Number(/startxref\n(\d+)/.exec(tail)![1])
+  const id0 = randomBytes(16)
+  const id = `/ID [<${id0.toString('hex')}> <${id0.toString('hex')}>]`
+  const sh = securityHandler(3, 'owner-pw', '', P_ALL, id0)
+  let len = head.length
+  const objOff = len
+  const obj = `${size} 0 obj\n${sh.dict}\nendobj\n`
+  len += obj.length
+  const x1 = len
+  const up1 = `xref\n${size} 1\n${String(objOff).padStart(10, '0')} 00000 n \ntrailer\n<< /Size ${size + 1} /Root 1 0 R /Info ${info} 0 R /Encrypt ${size} 0 R ${id} /Prev ${prev} >>\nstartxref\n${x1}\n%%EOF\n`
+  len += up1.length
+  const up2 = `xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size ${size + 1} /Root 1 0 R /Info ${info} 0 R /Prev ${x1} >>\nstartxref\n${len}\n%%EOF\n`
+  return {
+    ...base,
+    bytes: new Uint8Array(Buffer.concat([head, Buffer.from(obj + up1 + up2, 'latin1')]))
+  }
 }
 
 /** How many 16-byte windows (one every 64 bytes) of `needles` occur in `hay`. */

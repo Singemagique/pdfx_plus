@@ -4,15 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { usePaste } from './usePaste'
 import { imageToPdf } from '../pdfx/images'
-import { importIntoDocs } from '../pdfx/source'
+import { importIntoDocs, loadIncomingPages } from '../pdfx/source'
 import type { Collection } from './useCollection'
+import type { DocEntry, PageEntry, PdfSource } from '../types'
 
 vi.mock('../pdfx/images', () => ({ imageToPdf: vi.fn() }))
 vi.mock('../pdfx/source', () => ({
   importIntoDocs: vi.fn(),
   loadIncomingPages: vi.fn(),
   loadSource: vi.fn(),
-  pagesFromSource: vi.fn()
+  pagesFromSource: vi.fn(),
+  withProtectionFailure: (m: string) => m
 }))
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -107,5 +109,58 @@ describe('pasteImage holds `busy` like its pasteFiles sibling', () => {
     expect(flash).toHaveBeenCalledWith('Could not paste image')
     expect(busyCalls).toEqual([true, false])
     consoleError.mockRestore()
+  })
+})
+
+describe('pasted pages of a protected PDF are announced (pdfx/protection.ts incomingNotice)', () => {
+  const sourceOf = (id: string, rights?: number): PdfSource => {
+    const s: PdfSource = { id, bytes: new Uint8Array(), pdf: null as never }
+    if (rights !== undefined)
+      s.protection = { revision: 6, rawP: -3904 | rights, rights, readable: true, fileName: 'Secret' } // prettier-ignore
+    return s
+  }
+  const pageOf = (s: PdfSource): PageEntry => ({ id: `${s.id}-0`, source: s, pageIndex: 0, width: 1, height: 1 }) // prettier-ignore
+
+  /** Paste one file after the selected page of document "Mine"; returns insertPagesAfter. */
+  async function pasteAfterPage(flash: (m: string) => void): Promise<ReturnType<typeof vi.fn>> {
+    window.api.readClipboardFiles = vi.fn(async () => [{ name: 'Secret.pdf', data: new Uint8Array([1]) }]) // prettier-ignore
+    const mine: DocEntry = { id: 'Mine', name: 'Mine', pages: [pageOf(sourceOf('m'))] }
+    const insertPagesAfter = vi.fn()
+    const collection = {
+      docs: [mine],
+      selected: { docId: 'Mine', pageId: 'm-0' },
+      setDocs: vi.fn(),
+      insertPagesAfter,
+      pasteAfterSelected: vi.fn()
+    } as unknown as Collection
+    let handle: (() => Promise<void>) | null = null
+    const Harness = (): null => {
+      handle = usePaste(
+        collection,
+        vi.fn(async () => {}),
+        vi.fn(),
+        flash
+      ).handlePaste
+      return null
+    }
+    await act(async () => root.render(createElement(Harness)))
+    await act(async () => handle!())
+    return insertPagesAfter
+  }
+
+  it('by their protected file', async () => {
+    const flash = vi.fn()
+    vi.mocked(loadIncomingPages).mockResolvedValue([pageOf(sourceOf('s', 0x400))])
+    expect(await pasteAfterPage(flash)).toHaveBeenCalled()
+    expect(flash).toHaveBeenCalledWith(
+      '“Secret” is protected: its pages can be exported and reordered, but not changed.'
+    )
+  })
+
+  it('an unprotected PDF says nothing', async () => {
+    const flash = vi.fn()
+    vi.mocked(loadIncomingPages).mockResolvedValue([pageOf(sourceOf('p'))])
+    await pasteAfterPage(flash)
+    expect(flash).not.toHaveBeenCalled()
   })
 })

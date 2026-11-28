@@ -16,6 +16,14 @@ export interface PdfSource {
    * ever sees ciphertext; otherwise `bytes` are the original file and the source is view-only.
    */
   protection?: SourceProtection
+  /**
+   * Set when pdf.js read the file and found nothing to decrypt (no /Encrypt in its newest
+   * trailer): the bytes are exactly what the viewer shows. pdf-lib takes trailer entries from every
+   * cross-reference section, so a file "unprotected" by an appended update (an older trailer still
+   * says /Encrypt) looks encrypted to it; the export copies such a source as it is (build.ts
+   * `loadPlain`), as 1.1.4 did.
+   */
+  plaintext?: true
 }
 
 export interface PageEntry {

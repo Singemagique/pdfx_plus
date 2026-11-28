@@ -32,6 +32,14 @@ function wasmBinary(): Promise<ArrayBuffer> {
   return wasm
 }
 
+/**
+ * How long one unlock may take before its worker is terminated and the source opens view-only:
+ * a crafted file can keep PDFium looping, and the open waits on the unlock (busy overlay held).
+ * 20 s plus 0.5 s per MiB [est]: the decrypt runs at 24-44 MB/s and the pdf-lib check is a parse
+ * [measured, Node], so a genuine file stays far inside it; 512 MiB gets about 4.6 min.
+ */
+export const unlockTimeoutMs = (size: number): number => 20_000 + (500 * size) / 2 ** 20
+
 /** Decrypt `bytes` (owner password only) in a throwaway worker. Never throws. */
 export async function unlockInWorker(bytes: Uint8Array): Promise<UnlockResult> {
   if (bytes.length > MAX_UNLOCK_BYTES) return { ok: false, reason: 'too-large' }
@@ -43,10 +51,18 @@ export async function unlockInWorker(bytes: Uint8Array): Promise<UnlockResult> {
   }
   return new Promise<UnlockResult>((resolve) => {
     const worker = new UnlockWorker()
+    let settled = false
     const done = (r: UnlockResult): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
       worker.terminate()
       resolve(r)
     }
+    const timer = setTimeout(
+      () => done({ ok: false, reason: 'timeout' }),
+      unlockTimeoutMs(bytes.length)
+    )
     worker.onmessage = (e: MessageEvent<UnlockResult>) => done(e.data)
     worker.onerror = (e) => {
       e.preventDefault()

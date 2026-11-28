@@ -16,7 +16,8 @@
 // save dialog, with a message naming the document.
 //
 // Fail closed everywhere: PDFium not seeing the encryption pdf.js reported, a save PDFium does not
-// verify as decrypted, a page count that changed, a file too large for the unlock: the source stays
+// verify as decrypted, or pdf-lib still takes for encrypted (`unlockAndCheck`), a page count that
+// changed, a file too large for the unlock, an unlock that does not finish: the source stays
 // on its original bytes, `readable: false`, view-only (every export refused, OCR skipped).
 //
 // Permissions are read with FPDF_GetDocUserPermissions: it returns /P exactly whatever password
@@ -25,6 +26,7 @@
 // @embedpdf/pdfium 2.14.4]. So a file whose owner password is empty is treated by its /P, which is
 // stricter than Acrobat (it grants full access then); deliberate.
 
+import { PDFDocument } from 'pdf-lib'
 import { makePageKey } from '../edit/model'
 import type { DocEntry } from '../types'
 import type { EditLayer } from './build'
@@ -79,6 +81,11 @@ export interface SourceProtection {
    * original (encrypted) bytes and is view-only.
    */
   readable: boolean
+  /**
+   * The protected file's own name (no extension), when it was opened from a named file: the
+   * messages name it when its pages sit in another document (Add pages, paste, drop).
+   */
+  fileName?: string
 }
 
 /** Every right granted: an export of it removes no restriction. */
@@ -96,10 +103,10 @@ export type UnlockResult =
        * 'load': PDFium could not open it (`code`: FPDF_GetLastError, 4 = a password is needed);
        * 'not-encrypted': PDFium saw no security handler (pdf.js did): never saved, because a save
        * would copy the ciphertext out unencrypted; 'save' / 'verify': the rewrite failed or did
-       * not come out decrypted with the same pages; 'too-large' / 'crash': the worker's
-       * (unlock-client.ts).
+       * not come out decrypted with the same pages (or pdf-lib still takes it for encrypted,
+       * `unlockAndCheck`); 'too-large' / 'crash' / 'timeout': the worker's (unlock-client.ts).
        */
-      reason: 'load' | 'not-encrypted' | 'save' | 'verify' | 'too-large' | 'crash'
+      reason: 'load' | 'not-encrypted' | 'save' | 'verify' | 'too-large' | 'crash' | 'timeout'
       code?: number
     }
 
@@ -155,17 +162,62 @@ export function neutralizeStaleXRefStreams(bytes: Uint8Array): boolean {
   if (!dict || /\/Encrypt\b/.test(dict[1])) return false
   const entry = /(\d{10}) \d{5} n/g
   const body = table.slice(0, trailer)
+  const offsets: number[] = []
   for (let m = entry.exec(body); m; m = entry.exec(body)) {
     const off = Number(m[1])
     if (off >= bytes.length) return false
-    const head = latin1.decode(bytes.subarray(off, Math.min(bytes.length, off + 4096)))
+    offsets.push(off)
+  }
+  // Each object's dictionary is read up to its `stream` / `endobj` keyword, however long: PDFium
+  // writes the keys sorted, so a long /Index (a file updated many times) can put /Type past any
+  // fixed window. The window grows until the keyword shows, bounded by the next object (or the
+  // table), so stream data is not decoded and the scan stays linear.
+  const sorted = [...new Set(offsets)].sort((a, b) => a - b)
+  sorted.forEach((off, i) => {
+    const end = Math.min(i + 1 < sorted.length ? sorted[i + 1] : at, bytes.length)
+    if (end <= off) return
+    let head = ''
+    for (let n = 4096; ; n *= 4) {
+      const to = Math.min(off + n, end)
+      head = latin1.decode(bytes.subarray(off, to))
+      if (to === end || /stream|endobj/.test(head)) break
+    }
     const stop = head.search(/stream|endobj/)
     const d = stop < 0 ? head : head.slice(0, stop)
-    if (!/\/Type\s*\/XRef\b/.test(d)) continue
+    if (!/\/Type\s*\/XRef\b/.test(d)) return
     for (let k = d.indexOf('/Encrypt'); k >= 0; k = d.indexOf('/Encrypt', k + 8))
       bytes.set([0x2f, 0x4e, 0x6f, 0x43, 0x72, 0x79, 0x70, 0x74], off + k) // "/NoCrypt"
-  }
+  })
   return true
+}
+
+/**
+ * Whether pdf-lib (which every export copies pages with) would still take `bytes` for an encrypted
+ * file. It reads trailer entries from every cross-reference section it parses, so any stale
+ * /Encrypt that `neutralizeStaleXRefStreams` missed shows here. A file pdf-lib cannot parse at all
+ * counts as not encrypted: the export then fails on the parse, as for any unparseable PDF.
+ */
+export async function pdfLibSeesEncryption(bytes: Uint8Array): Promise<boolean> {
+  try {
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false })
+    return doc.isEncrypted
+  } catch {
+    return false
+  }
+}
+
+/**
+ * `unlockOwnerProtected`, then the check pdf-lib's view needs: a rewrite pdf-lib still takes for
+ * encrypted fails closed (`verify`), so the source opens view-only with the open notice saying so,
+ * instead of failing late at export. What the unlock worker runs (unlock-worker.ts).
+ */
+export async function unlockAndCheck(
+  pdfium: PdfiumModule,
+  bytes: Uint8Array
+): Promise<UnlockResult> {
+  const r = unlockOwnerProtected(pdfium, bytes)
+  if (r.ok && (await pdfLibSeesEncryption(r.bytes))) return { ok: false, reason: 'verify' }
+  return r
 }
 
 /**
@@ -285,6 +337,14 @@ export function allows(rights: number, need: PageNeed): boolean {
   return has(rights, RIGHT.modify) && has(rights, RIGHT.extract)
 }
 
+/**
+ * Whether the text of a source with `p` may be copied out (Copy Page Text): "extract" granted, on
+ * a source PDFx could decrypt. Find still searches it: searching shows where the text is, as
+ * Acrobat does under the same permissions, and copies nothing.
+ */
+export const canCopyText = (p: SourceProtection | undefined): boolean =>
+  !p || (p.readable && has(p.rights, RIGHT.extract))
+
 /** Whether a page of a source with `p` may be changed (its content rewritten). */
 export const canModify = (p: SourceProtection | undefined): boolean =>
   !p || (p.readable && has(p.rights, RIGHT.modify))
@@ -303,21 +363,89 @@ export function deniedItems(rights: number): string[] {
   return denied
 }
 
-/** The refusal copy for page `n` (1-based, in its document `name`) that needs `need`. */
-function needMessage(name: string, p: SourceProtection, need: PageNeed, n: number): string {
-  if (!p.readable) return `“${name}” is protected, and PDFx couldn’t prepare it for export.`
-  if (need === 'assemble')
-    return `“${name}” is protected: its permissions don’t allow copying its pages into a new PDF.`
-  if (need === 'modify' || !has(p.rights, RIGHT.modify))
-    return `“${name}” is protected: its permissions don’t allow changes, so your edits on page ${n} can’t be exported.`
-  return `“${name}” is protected: its permissions don’t allow copying its text, so the recognized text on page ${n} can’t be exported. Turn off Include Recognized Text When Exporting to export the page without it.`
+/** Why a page of a source with `p` cannot be exported with `need`, or null when it can. */
+type RefusalReason = 'unreadable' | 'assemble' | 'modify' | 'extract'
+
+function refusalReason(p: SourceProtection, need: PageNeed): RefusalReason | null {
+  if (!p.readable) return 'unreadable'
+  if (allows(p.rights, need)) return null
+  if (need === 'assemble') return 'assemble'
+  return need === 'modify' || !has(p.rights, RIGHT.modify) ? 'modify' : 'extract'
 }
 
-/** A page as the gate sees it: its document's name, its 1-based place there, key and source. */
+/** "page 3", "pages 3–4", "pages 1, 3–5, 9" (1-based numbers, any order, repeats ignored). */
+export function pageList(ns: readonly number[]): string {
+  const sorted = [...new Set(ns)].sort((a, b) => a - b)
+  const runs: string[] = []
+  for (let i = 0; i < sorted.length; ) {
+    let j = i
+    while (j + 1 < sorted.length && sorted[j + 1] === sorted[j] + 1) j++
+    runs.push(j === i ? `${sorted[i]}` : `${sorted[i]}–${sorted[j]}`)
+    i = j + 1
+  }
+  const shown = runs.length > 6 ? `${runs.slice(0, 5).join(', ')} and others` : runs.join(', ')
+  return `${sorted.length === 1 ? 'page' : 'pages'} ${shown}`
+}
+
+const OCR_HINT = ' Turn off Include Recognized Text When Exporting to export the page without it.'
+
+/** “F”, the protected file a page came from, as the messages name it. */
+const protectedFile = (p: SourceProtection): string =>
+  p.fileName ? `the protected “${p.fileName}”` : 'a protected PDF'
+
+/**
+ * The refusal copy for `page`, refused for `reason`. When every page of its document comes from
+ * the same protected source, the document is the protected one ("“C” is protected: …"); otherwise
+ * the copy says which of its pages come from which protected file, so the user knows what to
+ * remove ("Pages 3–4 of “Mine” come from the protected “C”, whose …").
+ */
+function refusalMessage(
+  page: GatePage,
+  reason: RefusalReason,
+  pages: readonly GatePage[],
+  edits: Partial<EditLayer> | undefined
+): string {
+  const p = page.protection!
+  const inDoc = pages.filter((q) => q.doc === page.doc)
+  const ns = inDoc
+    .filter(
+      (q) =>
+        q.source === page.source &&
+        q.protection &&
+        refusalReason(q.protection, pageNeeds(edits, q.key)) === reason
+    )
+    .map((q) => q.n)
+  const where = pageList(ns)
+  if (inDoc.every((q) => q.source === page.source)) {
+    const doc = `“${page.name}” is protected`
+    if (reason === 'unreadable') return `${doc}, and PDFx couldn’t prepare it for export.`
+    if (reason === 'assemble')
+      return `${doc}: its permissions don’t allow copying its pages into a new PDF.`
+    if (reason === 'modify')
+      return `${doc}: its permissions don’t allow changes, so your edits on ${where} can’t be exported.`
+    return `${doc}: its permissions don’t allow copying its text, so the recognized text on ${where} can’t be exported.${OCR_HINT}`
+  }
+  const one = ns.length === 1
+  const from = `${where[0].toUpperCase()}${where.slice(1)} of “${page.name}” ${one ? 'comes' : 'come'} from ${protectedFile(p)}`
+  const them = one ? 'it' : 'them'
+  if (reason === 'unreadable') return `${from}, which PDFx couldn’t prepare for export.`
+  if (reason === 'assemble')
+    return `${from}, whose permissions don’t allow copying its pages into a new PDF.`
+  if (reason === 'modify')
+    return `${from}, whose permissions don’t allow changes, so your edits on ${them} can’t be exported.`
+  return `${from}, whose permissions don’t allow copying its text, so the recognized text on ${them} can’t be exported.${OCR_HINT}`
+}
+
+/**
+ * A page as the gate sees it: its document's name and index (`doc`), its 1-based place there, its
+ * key, its source's id and protection.
+ */
 interface GatePage {
   name: string
+  doc: number
   n: number
   key: string
+  source: string
   protection?: SourceProtection
 }
 
@@ -337,29 +465,41 @@ function refusalOf(
   for (const page of pages) {
     const p = page.protection
     if (!p) continue
-    const need = pageNeeds(edits, page.key)
-    if (!p.readable || !allows(p.rights, need))
-      return { message: needMessage(page.name, p, need, page.n) }
+    const reason = refusalReason(p, pageNeeds(edits, page.key))
+    if (reason) return { message: refusalMessage(page, reason, pages, edits) }
   }
-  const restricted = pages.find((pg) => outputRights([pg]) !== null)
+  const rightsOf = (pg: GatePage): number | null => outputRights([pg])
+  const restricted = pages.find((pg) => rightsOf(pg) !== null)
   if (!restricted) return null
   if (kind === 'sign')
     return {
       message: `“${restricted.name}” is protected; PDFx can’t sign a copy that keeps its restrictions yet.`
     }
-  if (kind === 'pdfx' && new Set(pages.map((pg) => outputRights([pg]))).size > 1)
+  if (kind === 'pdfx' && new Set(pages.map(rightsOf)).size > 1) {
+    // Within one document: saving it alone would be refused the same way, so say what to move.
+    const mixed = pages.find(
+      (pg) =>
+        rightsOf(pg) !== null && pages.some((q) => q.doc === pg.doc && rightsOf(q) !== rightsOf(pg))
+    )
+    if (mixed)
+      return {
+        message: `“${mixed.name}” has pages from ${protectedFile(mixed.protection!)} mixed with other pages: export it as PDF or ZIP, or move those pages into a document of their own.`
+      }
     return {
       message: `“${restricted.name}” is protected: save it as a .pdfx of its own, or export the collection as PDF or ZIP, so its restrictions don’t pass to the other documents.`
     }
+  }
   return null
 }
 
 const gatePages = (docs: readonly DocEntry[]): GatePage[] =>
-  docs.flatMap((doc) =>
+  docs.flatMap((doc, d) =>
     doc.pages.map((page, i) => ({
       name: doc.name,
+      doc: d,
       n: i + 1,
       key: makePageKey(page.source.id, page.pageIndex),
+      source: page.source.id,
       protection: page.source.protection
     }))
   )
@@ -385,11 +525,16 @@ export function assertExportable(
   edits: Partial<EditLayer> | undefined,
   kind: ExportKind
 ): void {
+  // No documents here: each source counts as a document of its own, numbered by output page.
+  const docOf = new Map<string, number>()
+  for (const p of pages) if (!docOf.has(p.sourceKey)) docOf.set(p.sourceKey, docOf.size)
   const refusal = refusalOf(
     pages.map((p, i) => ({
       name: 'A protected source PDF',
+      doc: docOf.get(p.sourceKey)!,
       n: i + 1,
       key: makePageKey(p.sourceKey, p.pageIndex),
+      source: p.sourceKey,
       protection: p.protection
     })),
     edits,
@@ -400,21 +545,29 @@ export function assertExportable(
 
 /**
  * The note the "Saved" flash appends when the output keeps restrictions: " · keeps the
- * restrictions of “X” (no printing, no copying text)". Empty when it keeps none. For a ZIP, the
- * first entry that keeps any.
+ * restrictions of “X” (no printing, no copying text)". Empty when it keeps none. “X” is the
+ * protected file's own name when known (its pages may sit in another document), else the
+ * document's. For a ZIP, the first entry that keeps any, and how many more do.
  */
 export function restrictionNote(docs: readonly DocEntry[], kind: ExportKind): string {
   const groups = kind === 'zip' ? docs.map((d) => [d]) : [docs]
+  const notes: string[] = []
   for (const group of groups) {
     const pages = gatePages(group)
     const rights = outputRights(pages)
     if (rights === null) continue
-    const names = [...new Set(pages.filter((p) => outputRights([p]) !== null).map((p) => p.name))]
+    const names = [
+      ...new Set(
+        pages.filter((p) => outputRights([p]) !== null).map((p) => p.protection?.fileName ?? p.name)
+      )
+    ]
     const who = names.length > 1 ? `“${names[0]}” and ${names.length - 1} more` : `“${names[0]}”`
     const what = deniedItems(rights).map((d) => `no ${d}`)
-    return ` · keeps the restrictions of ${who} (${what.join(', ')})`
+    notes.push(` · keeps the restrictions of ${who} (${what.join(', ')})`)
   }
-  return ''
+  if (notes.length <= 1) return notes[0] ?? ''
+  const more = notes.length - 1
+  return `${notes[0]}; ${more} more ZIP ${more === 1 ? 'entry keeps' : 'entries keep'} restrictions too`
 }
 
 /**
@@ -432,6 +585,34 @@ export function openNotice(name: string, p: SourceProtection | undefined): strin
   }
   const what = deniedItems(p.rights).map((d) => `no ${d}`)
   return `“${name}” is protected: exports keep its restrictions (${what.join(', ')}).`
+}
+
+/**
+ * The open notice for everything just brought in: the documents opened (`docs`, named as their
+ * documents) and the pages added into existing documents (`pages`: Add pages, paste, a drop,
+ * named by their protected file). One notice per protected source, the first said in full and
+ * the others counted, or null when none restricts anything.
+ */
+export function incomingNotice(
+  docs: readonly DocEntry[],
+  pages: readonly { source: { id: string; protection?: SourceProtection } }[] = []
+): string | null {
+  const seen = new Set<string>()
+  const notices: string[] = []
+  const add = (id: string, name: string, p: SourceProtection | undefined): void => {
+    if (seen.has(id)) return
+    seen.add(id)
+    const notice = openNotice(name, p)
+    if (notice) notices.push(notice)
+  }
+  for (const d of docs) for (const pg of d.pages) add(pg.source.id, d.name, pg.source.protection)
+  for (const pg of pages)
+    add(pg.source.id, pg.source.protection?.fileName ?? 'Added PDF', pg.source.protection)
+  if (notices.length === 0) return null
+  const more = notices.length - 1
+  return more === 0
+    ? notices[0]
+    : `${notices[0]} · and ${more} more protected ${more === 1 ? 'document' : 'documents'}`
 }
 
 /**
