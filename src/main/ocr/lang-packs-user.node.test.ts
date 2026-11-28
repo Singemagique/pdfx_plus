@@ -311,7 +311,8 @@ describe('Install from file… of a file PDFx cannot verify', () => {
     ] as const) {
       z.gunzips.length = 0
       expect(await p.installFile(src(`${name}.gz`, gz(raw))), name).toMatchObject(want)
-      expect(z.gunzips, name).toEqual([cap])
+      expect(z.gunzips, name).toHaveLength(1)
+      expect(z.gunzips[0], name).toMatchObject(cap)
     }
     // The exact bundled and catalogue downloads need no gunzip at all.
     z.gunzips.length = 0
@@ -362,7 +363,9 @@ describe('Install from file… of a file PDFx cannot verify', () => {
     const bomb = gzipSync(new Uint8Array(INSTALL_MAX_BYTES + 1024))
     expect(bomb.length).toBeLessThan(200_000)
     expect(await p.installFile(src('bomb.gz', bomb))).toEqual({ ok: false, error: 'too-large' })
-    expect(z.gunzips).toEqual([{ maxOutputLength: INSTALL_MAX_BYTES - 1 }])
+    expect(z.gunzips).toHaveLength(1)
+    // Large chunks: each one is a trip through a thread pool other work may be queued on.
+    expect(z.gunzips[0]).toEqual({ maxOutputLength: INSTALL_MAX_BYTES - 1, chunkSize: 1 << 20 })
     expect(files(userDir)).toEqual([])
   })
 

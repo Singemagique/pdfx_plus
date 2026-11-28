@@ -950,13 +950,20 @@ const isGzipBytes = (b: Uint8Array): boolean => b.length >= 2 && b[0] === 0x1f &
 
 const gunzipAsync = promisify(gunzip)
 
+/**
+ * Every output chunk is one trip through the libuv thread pool, queued behind whatever else uses it:
+ * zlib's 16 KB default makes 6,400 of them for a 100 MB file, 1 MiB makes 100 (and is about four
+ * times as fast on an idle pool).
+ */
+const GUNZIP_CHUNK = 1 << 20
+
 /** Gunzip to at most `max` bytes, off the main thread; zlib stops once it would pass that. */
 async function gunzipBounded(
   bytes: Uint8Array,
   max: number
 ): Promise<{ raw: Uint8Array } | { error: 'too-large' | 'invalid-file' }> {
   try {
-    const b = await gunzipAsync(bytes, { maxOutputLength: max })
+    const b = await gunzipAsync(bytes, { maxOutputLength: max, chunkSize: GUNZIP_CHUNK })
     // A plain Uint8Array over the same memory: no second copy of a file this large.
     return { raw: new Uint8Array(b.buffer, b.byteOffset, b.byteLength) }
   } catch (e) {
