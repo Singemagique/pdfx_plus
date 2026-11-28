@@ -1,4 +1,5 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist'
+import type { SourceProtection } from './pdfx/protection'
 
 export interface PdfSource {
   id: string
@@ -9,6 +10,12 @@ export interface PdfSource {
    * read at load): such a source skips OCR triage and is auto-recognised (DESIGN.md §3.4.1, D4).
    */
   origin?: 'image'
+  /**
+   * Set when the file was encrypted (owner password only; pdfx/protection.ts): what its author
+   * allowed. When `readable`, `bytes` and `pdf` are the DECRYPTED document, so nothing downstream
+   * ever sees ciphertext; otherwise `bytes` are the original file and the source is view-only.
+   */
+  protection?: SourceProtection
 }
 
 export interface PageEntry {

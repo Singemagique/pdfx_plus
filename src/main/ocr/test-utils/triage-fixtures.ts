@@ -10,14 +10,15 @@
 // - `addText`: vector text over a page, visible or invisible (fax-header, near-scanned-bates,
 //   ocr-foreign, mixed, text pages), in any render mode.
 // - `encryptedScan`: a scan written with the Standard security handler, owner password only
-//   (encrypted-owner; R2 RC4-40, R3 RC4-128 and R6 AES-256), ported from the PR0 spike's
-//   encrypt.mjs (ISO 32000-1 7.6.3 algorithms 2–5, ISO 32000-2 algorithm 2.B).
+//   (encrypted-owner; R2 RC4-40, R3 RC4-128, R4 AES-128 and R6 AES-256), through the shared
+//   writer src/shared/test-utils/standard-security.ts (ISO 32000-1 7.6.3 algorithms 2–5, ISO
+//   32000-2 algorithm 2.B; first ported from the PR0 spike's encrypt.mjs).
 // - `jpxPage`, `jpxMaskPage`, `j2k`, `jp2`: a page whose image (optionally Form-nested, or after
 //   many other objects), or an image's /SMask, is JPXDecode data we write by hand (SOC + SIZ +
 //   EOC, or that codestream in a JP2 wrapper). Triage only ever reads the SIZ, so the codestream
 //   needs no tiles; it must never be rendered.
 
-import { createCipheriv, createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { zlibSync } from 'fflate'
 import {
   PDFDict,
@@ -38,6 +39,7 @@ import type { GreyImage } from '../../../shared/ocr/test-utils/degrade'
 import { loadNodeSynthDeps } from '../../../shared/ocr/test-utils/node-deps'
 import { synthesize, type SynthResult } from '../../../shared/ocr/test-utils/synth'
 import type { Matrix6 } from '../../../shared/ocr/triage'
+import { securityHandler, type Revision } from '../../../shared/test-utils/standard-security'
 
 const scans = new Map<string, Promise<SynthResult>>()
 
@@ -259,143 +261,18 @@ export function paragraphItems(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Encryption (Standard security handler, owner password only).
-
-const PAD = Buffer.from('28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A', 'hex')
-const md5 = (...b: Buffer[]): Buffer => createHash('md5').update(Buffer.concat(b)).digest()
-const padPw = (pw: string): Buffer =>
-  Buffer.concat([Buffer.from(pw, 'latin1'), PAD]).subarray(0, 32)
-
-function rc4(key: Buffer, data: Buffer): Buffer {
-  const s = Array.from({ length: 256 }, (_, i) => i)
-  for (let i = 0, j = 0; i < 256; i++) {
-    j = (j + s[i] + key[i % key.length]) & 255
-    ;[s[i], s[j]] = [s[j], s[i]]
-  }
-  const out = Buffer.alloc(data.length)
-  for (let k = 0, i = 0, j = 0; k < data.length; k++) {
-    i = (i + 1) & 255
-    j = (j + s[i]) & 255
-    ;[s[i], s[j]] = [s[j], s[i]]
-    out[k] = data[k] ^ s[(s[i] + s[j]) & 255]
-  }
-  return out
-}
-
-const le32 = (v: number): Buffer => {
-  const b = Buffer.alloc(4)
-  b.writeInt32LE(v)
-  return b
-}
-
-function aesCbc(bits: number, key: Buffer, iv: Buffer, data: Buffer, pad = true): Buffer {
-  const c = createCipheriv(`aes-${bits}-cbc`, key, iv)
-  c.setAutoPadding(pad)
-  return Buffer.concat([c.update(data), c.final()])
-}
-
-/** ISO 32000-2 Algorithm 2.B. */
-function hash2B(pw: Buffer, salt: Buffer, udata: Buffer): Buffer {
-  let k = createHash('sha256')
-    .update(Buffer.concat([pw, salt, udata]))
-    .digest()
-  for (let i = 0; ; i++) {
-    const k1 = Buffer.concat(Array(64).fill(Buffer.concat([pw, k, udata])))
-    const e = aesCbc(128, k.subarray(0, 16), k.subarray(16, 32), k1, false)
-    let sum = 0
-    for (let j = 0; j < 16; j++) sum += e[j]
-    k = createHash(['sha256', 'sha384', 'sha512'][sum % 3])
-      .update(e)
-      .digest()
-    if (i >= 63 && e[e.length - 1] <= i - 31) break
-  }
-  return k.subarray(0, 32)
-}
-
-interface Handler {
-  dict: string
-  enc: (num: number, gen: number, data: Buffer) => Buffer
-}
-
-function securityHandler(
-  R: 2 | 3 | 6,
-  owner: string,
-  user: string,
-  P: number,
-  id0: Buffer
-): Handler {
-  if (R === 6) {
-    const fileKey = randomBytes(32)
-    const upw = Buffer.from(user, 'utf8')
-    const opw = Buffer.from(owner, 'utf8')
-    const uvs = randomBytes(8)
-    const uks = randomBytes(8)
-    const U = Buffer.concat([hash2B(upw, uvs, Buffer.alloc(0)), uvs, uks])
-    const UE = aesCbc(256, hash2B(upw, uks, Buffer.alloc(0)), Buffer.alloc(16), fileKey, false)
-    const ovs = randomBytes(8)
-    const oks = randomBytes(8)
-    const O = Buffer.concat([hash2B(opw, ovs, U), ovs, oks])
-    const OE = aesCbc(256, hash2B(opw, oks, U), Buffer.alloc(16), fileKey, false)
-    const perms = Buffer.concat([
-      le32(P),
-      Buffer.from([0xff, 0xff, 0xff, 0xff]),
-      Buffer.from('Tadb'),
-      randomBytes(4)
-    ])
-    const c = createCipheriv('aes-256-ecb', fileKey, null)
-    c.setAutoPadding(false)
-    const Perms = Buffer.concat([c.update(perms), c.final()])
-    return {
-      dict: `<< /Filter /Standard /V 5 /R 6 /Length 256 /P ${P} /O <${O.toString('hex')}> /U <${U.toString('hex')}> /OE <${OE.toString('hex')}> /UE <${UE.toString('hex')}> /Perms <${Perms.toString('hex')}> /CF << /StdCF << /CFM /AESV3 /AuthEvent /DocOpen /Length 32 >> >> /StmF /StdCF /StrF /StdCF >>`,
-      enc: (_num, _gen, data) => {
-        const iv = randomBytes(16)
-        return Buffer.concat([iv, aesCbc(256, fileKey, iv, data)])
-      }
-    }
-  }
-  // R2 is RC4-40 (5-byte key, no 50/19 rounds, Algorithm 4 for U); R3 is RC4-128.
-  const r2 = R === 2
-  const len = r2 ? 5 : 16
-  // Algorithm 3: O.
-  let h = md5(padPw(owner || user))
-  if (!r2) for (let i = 0; i < 50; i++) h = md5(h)
-  const okey = h.subarray(0, len)
-  let O = rc4(okey, padPw(user))
-  if (!r2) for (let i = 1; i <= 19; i++) O = rc4(Buffer.from(okey.map((b) => b ^ i)), O)
-  // Algorithm 2: the file key.
-  let k = md5(padPw(user), O, le32(P), id0)
-  if (!r2) for (let i = 0; i < 50; i++) k = md5(k.subarray(0, len))
-  const key = k.subarray(0, len)
-  // Algorithm 4 (R2) or 5 (R3): U.
-  let U: Buffer
-  if (r2) U = rc4(key, PAD)
-  else {
-    let x = rc4(key, md5(PAD, id0))
-    for (let i = 1; i <= 19; i++) x = rc4(Buffer.from(key.map((b) => b ^ i)), x)
-    U = Buffer.concat([x, Buffer.alloc(16)])
-  }
-  const objKey = (num: number, gen: number): Buffer =>
-    md5(
-      key,
-      Buffer.from([num & 255, (num >> 8) & 255, (num >> 16) & 255, gen & 255, (gen >> 8) & 255])
-    ).subarray(0, Math.min(len + 5, 16))
-  return {
-    dict: r2
-      ? `<< /Filter /Standard /V 1 /R 2 /Length 40 /P ${P} /O <${O.toString('hex')}> /U <${U.toString('hex')}> >>`
-      : `<< /Filter /Standard /V 2 /R 3 /Length 128 /P ${P} /O <${O.toString('hex')}> /U <${U.toString('hex')}> >>`,
-    enc: (num, gen, data) => rc4(objKey(num, gen), data)
-  }
-}
+// Encryption (Standard security handler, owner password only): the shared writer
+// (src/shared/test-utils/standard-security.ts).
 
 /**
- * The scan as an encrypted one-page PDF: R3 (RC4-128) or R6 (AES-256), owner password only, so
- * PDFium and pdf.js open it with the empty password (PR0) and report revision `R`. With `user`
- * set, a password is needed to open it at all.
+ * The scan as an encrypted one-page PDF: R2 (RC4-40), R3 (RC4-128), R4 (AES-128) or R6
+ * (AES-256), owner password only, so PDFium and pdf.js open it with the empty password (PR0) and
+ * report revision `R`. With `user` set, a password is needed to open it at all.
  */
 export function encryptedScan(
   raster: GreyImage,
   dpi: number,
-  R: 2 | 3 | 6,
+  R: Revision,
   opts: { user?: string; owner?: string; P?: number } = {}
 ): Uint8Array {
   const id0 = randomBytes(16)

@@ -209,6 +209,10 @@ export async function computeIntegrity(doc: PDFDocument): Promise<IntegrityRecor
 /** Recompute the integrity record over PDF bytes (for the open-side tamper check). */
 export async function integrityOf(bytes: Uint8Array): Promise<IntegrityRecord> {
   const doc = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false })
+  // Encrypted content streams are ciphertext: hashing them proves nothing (and took ~50 s on one,
+  // see canonTokens). Callers treat a throw as "can't decide". An encrypted .pdfx is decrypted when
+  // it is opened (protection.ts), so the open-side check hashes its plaintext.
+  if (doc.isEncrypted) throw new Error('pdfx-canon: the PDF is encrypted')
   return computeIntegrity(doc)
 }
 

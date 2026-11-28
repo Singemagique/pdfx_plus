@@ -1,6 +1,12 @@
 import { useCallback } from 'react'
 import { imageToPdf } from '../pdfx/images'
-import { importIntoDocs, loadIncomingPages, loadSource, pagesFromSource } from '../pdfx/source'
+import {
+  importIntoDocs,
+  loadIncomingPages,
+  loadSource,
+  pagesFromSource,
+  withProtectionFailure
+} from '../pdfx/source'
 import { dedupeNames } from './names'
 import { findSelectedTarget } from './selection'
 import type { Collection } from './useCollection'
@@ -31,7 +37,7 @@ export function usePaste(
         insertPagesAfter(target, entries)
       } catch (error) {
         console.error('Paste failed', error)
-        flash('Could not paste')
+        flash(withProtectionFailure('Could not paste', error))
       } finally {
         setBusy(false)
       }

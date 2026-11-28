@@ -580,9 +580,12 @@ describe('the generated-char rule (PR0): IsGenerated before any text-object look
 })
 
 describe('encryption → protected (§3.0 #17)', () => {
-  it('RC4-40 (R2), RC4-128 (R3) and AES-256 (R6) owner-password scans are `protected`', async () => {
+  it('RC4-40 (R2), RC4-128 (R3), AES-128 (R4) and AES-256 (R6) owner-password scans are `protected`', async () => {
+    // Defence in depth: the renderer decrypts an owner-password source when it opens it and sends
+    // only the plaintext of one whose permissions allow OCR (pdfx/protection.ts); encrypted bytes
+    // that still arrive here are never read.
     const s = await scan('encrypted-owner')
-    for (const R of [2, 3, 6] as const) {
+    for (const R of [2, 3, 4, 6] as const) {
       const t = triage(encryptedScan(s.raster, 100, R))
       expect(t.pages).toEqual([
         {

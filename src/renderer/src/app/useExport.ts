@@ -14,6 +14,7 @@ import { summarizeDss, dssNote } from '../pdfx/dss-info'
 import { withOcrLayer } from '../pdfx/ocr-export'
 import { noOcrExportSource, type OcrExportSource } from '../ocr/export-source'
 import { makePageKey, type SignaturePlacement } from '../edit/model'
+import { exportRefusal, type ExportKind } from '../pdfx/protection'
 import type { DocEntry } from '../types'
 
 const PDFX_FILTER = { name: 'PDFX', extensions: ['pdfx'] }
@@ -77,6 +78,7 @@ export function useExport(
    */
   const saveWith = useCallback(
     async (
+      kind: ExportKind,
       defaultName: string,
       filter: SaveFilter,
       build: (
@@ -88,6 +90,13 @@ export function useExport(
     ) => {
       if (latest.current.docs.length === 0) {
         flash('Nothing to export')
+        return
+      }
+      // A protected source whose permissions this export would not keep (pdfx/protection.ts):
+      // refused before any prompt or dialog, so nothing is asked for an export that cannot happen.
+      const early = exportRefusal(latest.current.docs, kind)
+      if (early) {
+        flash(early.message)
         return
       }
       // D7: the persistent "Include Recognized Text When Exporting" setting. With it on, the
@@ -107,6 +116,12 @@ export function useExport(
         const { docs, editLayer } = latest.current
         if (docs.length === 0) {
           flash('Nothing to export')
+          return
+        }
+        // Again on what the collection is now: a protected page may have been added meanwhile.
+        const late = exportRefusal(docs, kind)
+        if (late) {
+          flash(late.message)
           return
         }
         const filename = path.split(/[\\/]/).pop() ?? defaultName
@@ -142,6 +157,7 @@ export function useExport(
   const exportCollection = useCallback(
     (kind: 'pdfx' | 'pdf') =>
       saveWith(
+        kind,
         `untitled.${kind}`,
         kind === 'pdfx' ? PDFX_FILTER : PDF_FILTER,
         (redacted, filename, layer, docs) =>
@@ -176,6 +192,11 @@ export function useExport(
         flash('Nothing to sign')
         return false
       }
+      const early = exportRefusal(latest.current.docs, 'sign')
+      if (early) {
+        flash(early.message)
+        return false
+      }
       // Only when the box is ticked: the same mid-job prompt as export, before the save dialog.
       if (includeRecognizedText && !(await ocr.flushOrConfirm(latest.current.docs))) return false
       const path = await window.api.chooseSavePath('signed.pdf', PDF_FILTER)
@@ -186,6 +207,11 @@ export function useExport(
         const { docs, editLayer } = latest.current
         if (docs.length === 0) {
           flash('Nothing to sign')
+          return false
+        }
+        const late = exportRefusal(docs, 'sign')
+        if (late) {
+          flash(late.message)
           return false
         }
         // When a placement is set, splice the visible appearance into a copy of the edit layer so
@@ -345,7 +371,7 @@ export function useExport(
   // One flat PDF per document, zipped: same shell, different bytes.
   const exportZip = useCallback(
     () =>
-      saveWith('untitled.zip', ZIP_FILTER, async (redacted, _filename, layer, docs) => {
+      saveWith('zip', 'untitled.zip', ZIP_FILTER, async (redacted, _filename, layer, docs) => {
         const entries: Record<string, Uint8Array> = {}
         const used = new Set<string>()
         for (const doc of docs) {

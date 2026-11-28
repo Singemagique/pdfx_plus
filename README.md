@@ -37,6 +37,12 @@ Drag and drop `.pdf` or `.pdfx` files anywhere in the window. Each document rend
 
 Beyond bundling, PDFx is a full editor: page transforms (rotate/crop), PNG stamps, annotations (text, ink, highlight, shapes), AcroForm form filling, **true** content redaction, and digital signatures — visual/ink plus cryptographic **PAdES** (baseline B-B through long-term **B-LT/B-LTA**) from a `.p12`/PFX file, a PKCS#11 smart card, or the Windows certificate store. Edits flatten into the PDF so any viewer sees them, and are mirrored in a backward-compatible manifest so a `.pdfx` reopens fully editable.
 
+**Protected PDFs.** A PDF whose author restricted what readers may do (an owner password: no
+printing, no copying text, no changes) opens without a password, as in any viewer. PDFx exports,
+signs and redacts it only when its permissions allow everything; otherwise the export is refused
+with a message that names the document, instead of writing a copy without its restrictions. Text
+recognition skips such PDFs. PDFs that need a password to open are not supported yet.
+
 See [SPEC.md](SPEC.md) for the format. It is short: the entire trick is one embedded JSON manifest.
 
 ## Text recognition (OCR)
@@ -85,8 +91,8 @@ PDFx can recognize the text in scanned pages and photos, so you can find words i
   pixels, which are blanked in a lossless copy of the image. Colour and greyscale JPEG scans and
   photos, including photos imported into PDFx, usually lose the whole image and its recognized
   text instead, because a lossless copy of a JPEG is more than twice its size. Images in CMYK or
-  with a colour profile, transparency or JPEG 2000 compression, images drawn tilted on the page,
-  very large images and images in encrypted PDFs are always removed whole. Either way nothing under
+  with a colour profile, transparency or JPEG 2000 compression, images drawn tilted on the page
+  and very large images are always removed whole. Either way nothing under
   the box survives, and the note next to the Redact tool says so when the whole image goes.
   Redacting a page of a PDF that
   PDFx already made searchable removes that page's recognized text; run Recognize Text again to

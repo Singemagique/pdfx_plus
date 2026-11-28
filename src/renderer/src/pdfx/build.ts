@@ -56,6 +56,7 @@ import {
 } from './ocr-export'
 import { markOcrDocument, readCatalogLang } from './ocr-marking'
 import { pruneDetached } from './reachable'
+import { assertExportable, ProtectedSourceError } from './protection'
 
 /**
  * The optional edit layer baked into pages on export (PRD §4.4). Overlays are keyed by
@@ -559,7 +560,7 @@ async function copyExportPages(
     const page = pages[slot]
     if (sources.has(page.sourceKey)) continue
     try {
-      sources.set(page.sourceKey, await PDFDocument.load(page.bytes, { ignoreEncryption: true }))
+      sources.set(page.sourceKey, await loadPlain(page.bytes))
     } catch (e) {
       throw pageError(slot + 1, page, e)
     }
@@ -605,6 +606,24 @@ async function copyExportPages(
     slots.forEach((s, i) => (copied[s] = result[i]))
   }
   return { copied, sources }
+}
+
+/**
+ * A source document for copying, never an encrypted one. pdf-lib cannot decrypt: with
+ * `ignoreEncryption` it used to load the still-encrypted streams and copyPages wrote them into the
+ * unencrypted output (pages with no readable content). Encrypted sources are decrypted when they
+ * are opened (protection.ts), so bytes that are still encrypted here are refused, never copied.
+ */
+async function loadPlain(bytes: Uint8Array): Promise<PDFDocument> {
+  try {
+    return await PDFDocument.load(bytes)
+  } catch (e) {
+    // pdf-lib's EncryptedPDFError (thrown before the catalog is read, so for every layout). Its
+    // ES5 build breaks `instanceof` on Error subclasses, hence the message.
+    if (e instanceof Error && /is encrypted/.test(e.message))
+      throw new ProtectedSourceError('the source PDF is still encrypted, so it cannot be exported')
+    throw e
+  }
 }
 
 /** Which export pages lose their source OCR layer, and where PDFium comes from (BuildOptions). */
@@ -655,7 +674,7 @@ async function stripMergedOcr(
     try {
       const pdfium = typeof strip.pdfium === 'function' ? await strip.pdfium() : strip.pdfium
       const { bytes } = stripOcrText(pdfium, pages[slot].bytes, merged)
-      sources.set(sourceKey, await PDFDocument.load(bytes, { ignoreEncryption: true }))
+      sources.set(sourceKey, await loadPlain(bytes))
     } catch (e) {
       throw pageError(slot + 1, pages[slot], e)
     }
@@ -695,6 +714,8 @@ export async function buildPdf(
   edits?: EditLayer,
   opts?: { stripSignatureFields?: boolean } & BuildOptions
 ): Promise<Uint8Array> {
+  // The hooks refuse first, naming the document (useExport, protection.ts `exportRefusal`).
+  assertExportable(pages)
   const output = await PDFDocument.create()
   const res = edits ? createFlattenResources(output, edits.attachments) : undefined
   // One OCR font per baked page of THIS output document (a zip builds one document per entry): its
@@ -733,6 +754,7 @@ export async function buildPdfx(
   edits?: EditLayer,
   opts?: BuildOptions
 ): Promise<Uint8Array> {
+  assertExportable(documents.flatMap((doc) => doc.pages))
   const output = await PDFDocument.create()
   const manifest: PdfxManifest = { pdfx: PDFX_VERSION, title, documents: [] }
 

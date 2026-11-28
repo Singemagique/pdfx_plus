@@ -40,6 +40,11 @@
 // (`flushOrConfirm`, rendered by OcrExportPrompt), the snapshot with the ocrSelect choices applied
 // (`applyOcrSelections`, auto only for scanned / near-scanned pages) and the D7 setting.
 //
+// Protected sources (§3.0 #17). An owner-password source is decrypted when it is opened
+// (pdfx/protection.ts), so its bytes here are the plaintext. One `ocrPermitted` does not allow is
+// `locked`: never Stage 0, never sent (no `open`, whatever asks for it), and its pages are answered
+// `protected` locally, the verdict the process gives encrypted bytes.
+//
 // Persistence: none (D8). Nothing recognised is ever written anywhere by this store.
 
 import {
@@ -57,6 +62,7 @@ import type { OcrStatus, PackedOcrPage, PageClass } from '../../../shared/ocr/ty
 import { defaultSettings, type Settings } from '../../../shared/settings'
 import { makePageKey } from '../edit/model'
 import type { EditLayer } from '../pdfx/build'
+import { ocrPermitted } from '../pdfx/protection'
 import type { PageText } from '../search/extract'
 import type { FindTextAccess } from '../search/find-controller'
 import type { DocEntry, PageEntry, PdfSource } from '../types'
@@ -241,6 +247,12 @@ interface SourceOcr {
   autoDropped: Set<number>
   /** Process crashes while this source's triage was outstanding. */
   triageCrashes: number
+  /**
+   * A protected source whose permissions do not allow adding searchable text (pdfx/protection.ts
+   * `ocrPermitted`). Its bytes are the DECRYPTED file, so they never go to the process: its gate
+   * never opens, every page gets a local `protected` verdict (`rec`), and dispatch skips it.
+   */
+  locked: boolean
 }
 
 interface LivePage {
@@ -328,6 +340,19 @@ const defaultIdle = (fn: () => void): (() => void) => {
   }
   const t = setTimeout(fn, 50)
   return () => clearTimeout(t)
+}
+
+/** The verdict the process gives every page of an encrypted source it may not read. */
+function protectedVerdict(index: number): TriagePage {
+  return {
+    index,
+    pageClass: 'protected',
+    renderDpi: null,
+    raster: null,
+    effectiveDpi: null,
+    bitsPerPixel: null,
+    imageOrigin: false
+  }
 }
 
 async function defaultUserUnit(pdf: PdfSource['pdf'], pageIndex: number): Promise<number> {
@@ -487,6 +512,8 @@ export function createOcrStore(opts: OcrStoreOptions): OcrStore {
   function rec(so: SourceOcr, index: number): PageRec {
     let r = so.pages.get(index)
     if (!r) so.pages.set(index, (r = { results: new Map(), crashes: 0 }))
+    // What triage in the process says of an encrypted source, decided here (see `locked`).
+    if (so.locked && !r.triage) r.triage = protectedVerdict(index)
     return r
   }
 
@@ -705,13 +732,16 @@ export function createOcrStore(opts: OcrStoreOptions): OcrStore {
         if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) continue
         let so = sources.get(bytes)
         if (!so) {
+          const locked = !ocrPermitted(p.source.protection)
           so = {
             src: mint('s'),
             pages: new Map(),
-            gate: 'unknown',
+            // A locked source never goes through Stage 0: it is never sent.
+            gate: locked ? 'closed' : 'unknown',
             autoDone: false,
             autoDropped: new Set(),
-            triageCrashes: 0
+            triageCrashes: 0,
+            locked
           }
           sources.set(bytes, so)
         }
@@ -930,9 +960,15 @@ export function createOcrStore(opts: OcrStoreOptions): OcrStore {
     const ls = live.get(src)
     if (!ls || ls.so.gate === 'open' || ls.so.gate === 'refused') return
     const so = ls.so
-    so.gate = 'open'
-    changed()
-    pump()
+    if (so.locked) {
+      // Never sent: its pages are answered here (`protected`), as triage would have.
+      for (const i of ls.pages.keys()) rec(so, i)
+      changed()
+    } else {
+      so.gate = 'open'
+      changed()
+      pump()
+    }
     void settingsReady.then(() => {
       if (disposed || !live.has(src) || so.autoDone) return
       if (!autoSetting(src)) return
@@ -1015,7 +1051,8 @@ export function createOcrStore(opts: OcrStoreOptions): OcrStore {
       }
       works.set(id, w)
       b.works.add(w)
-      ls.so.gate = 'open'
+      // A locked source's page was decided by its local verdict below; its gate stays shut.
+      if (!ls.so.locked) ls.so.gate = 'open'
       void unitFor(info.src, info.index)
       // Triage already answered for this page (this session or an earlier one): decide now.
       if (r.triage) decide(w, r)
@@ -1179,9 +1216,10 @@ export function createOcrStore(opts: OcrStoreOptions): OcrStore {
   /** Sources that need the process now: gated ones awaiting triage, and ones with work. */
   function sourcesNeedingWork(): string[] {
     const out = new Set<string>()
-    for (const w of works.values()) if (w.state === 'triage' || w.state === 'ready') out.add(w.src)
+    for (const w of works.values())
+      if (!w.so.locked && (w.state === 'triage' || w.state === 'ready')) out.add(w.src)
     for (const [src, ls] of live) {
-      if (ls.so.gate !== 'open' || ls.so.triageCrashes >= 2) continue
+      if (ls.so.locked || ls.so.gate !== 'open' || ls.so.triageCrashes >= 2) continue
       for (const i of ls.pages.keys()) {
         if (!ls.so.pages.get(i)?.triage) {
           out.add(src)
@@ -1208,7 +1246,8 @@ export function createOcrStore(opts: OcrStoreOptions): OcrStore {
     const target = postSession()
     for (const src of needed) {
       const ls = live.get(src)
-      if (!ls || ls.so.gate === 'refused') continue
+      // A locked source's (decrypted) bytes never leave the renderer, whatever asked for them.
+      if (!ls || ls.so.gate === 'refused' || ls.so.locked) continue
       if (opened.get(src) !== target) {
         if (!post({ open: { src, bytes: ls.bytes } })) continue
         opened.set(src, target)

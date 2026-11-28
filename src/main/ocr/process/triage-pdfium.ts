@@ -3,7 +3,11 @@
 // of worker_threads like raster-core.ts, so it runs in vitest against the real WASM.
 //
 // Per document: encryption first (FPDF_GetSecurityHandlerRevision ≠ −1 → every page `protected`,
-// §3.0 #17; nothing else is read). Per page:
+// §3.0 #17; nothing else is read). Since 1.1.5 the renderer decrypts an owner-password source when
+// it opens it, and sends a protected source's (plaintext) bytes only when `ocrPermitted` says so
+// (src/renderer/src/pdfx/protection.ts); encrypted bytes arriving here
+// anyway (defence in depth) still answer `protected`, also because some reads below search the raw
+// file (`imageStreamDict`, the JPX pre-check), which holds ciphertext then. Per page:
 // - FPDFText_*: every char, skipping generated ones BEFORE asking for a render mode (a generated
 //   char has no text object, PR0); render mode 3/7 or a glyphless OCR font = invisible; the visible
 //   chars' boxes (GetCharBox returns doubles l, r, b, t) give the text area (an exact union), the

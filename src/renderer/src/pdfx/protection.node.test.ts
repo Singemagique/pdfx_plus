@@ -1,0 +1,443 @@
+// Owner-password PDFs (DESIGN.md §3.0 #17): the unlock (PDFium FPDF_REMOVE_SECURITY), the
+// permission read-back, the fail-closed paths of loadSource, and the export gate's policy table.
+// Fixtures: src/shared/test-utils/standard-security.ts (R2 RC4-40, R3 RC4-128, R4 AESV2, R6
+// AESV3; classic and object-stream layouts), generated on every run.
+
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { PDFDocument } from 'pdf-lib'
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
+import 'pdfjs-dist/legacy/build/pdf.worker.mjs'
+
+import {
+  ALL_RIGHTS,
+  RIGHT,
+  assertExportable,
+  exportRefusal,
+  isUnrestricted,
+  normalizeRights,
+  ocrPermitted,
+  ProtectedSourceError,
+  unlockOwnerProtected,
+  type SourceProtection
+} from './protection'
+import {
+  loadSource,
+  PasswordRequiredError,
+  UnsupportedProtectionError,
+  withProtectionFailure
+} from './source'
+import { unlockInWorker } from './unlock-client'
+import { loadTestPdfium, type TextPdfium } from '../test-utils/pdfium'
+import type { PdfiumModule } from './redact'
+import type { DocEntry, PdfSource } from '../types'
+import {
+  P_ALL,
+  P_NONE,
+  REVISIONS,
+  cipherWindowsFound,
+  encryptedDoc,
+  holdsText,
+  writePdf,
+  type Revision
+} from '../../../shared/test-utils/standard-security'
+
+// The renderer imports the browser build; under Node the legacy build is pdf.js's entry.
+vi.mock('pdfjs-dist', async () => await import('pdfjs-dist/legacy/build/pdf.mjs'))
+vi.mock('./pdfjs-assets', () => ({ rendererPdfjsAssetOptions: () => ({ verbosity: 0 }) }))
+// The worker is the app's; the tests unlock with the test PDFium (the same pure function).
+vi.mock('./unlock-client', () => ({ unlockInWorker: vi.fn() }))
+
+let pdfium: TextPdfium
+
+beforeAll(async () => {
+  pdfium = await loadTestPdfium()
+})
+
+beforeEach(() => {
+  vi.mocked(unlockInWorker).mockReset()
+  vi.mocked(unlockInWorker).mockImplementation(async (b) => unlockOwnerProtected(pdfium, b))
+})
+
+interface PdfjsView {
+  text: string[]
+  title: unknown
+  filter: unknown
+  perms: number[] | null
+}
+
+async function pdfjsView(bytes: Uint8Array): Promise<PdfjsView> {
+  const pdf = await getDocument({ data: bytes.slice(), verbosity: 0 }).promise
+  try {
+    const text: string[] = []
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const tc = await (await pdf.getPage(i)).getTextContent()
+      text.push(tc.items.map((it) => ('str' in it ? it.str : '')).join(''))
+    }
+    const info = (await pdf.getMetadata()).info as Record<string, unknown>
+    return { text, title: info.Title, filter: info.EncryptFilterName, perms: await pdf.getPermissions() } // prettier-ignore
+  } finally {
+    await pdf.destroy()
+  }
+}
+
+/** PDFium's page-n text (whitespace-normalised), via the test module. */
+function pdfiumText(bytes: Uint8Array, page: number): string {
+  const rt = pdfium.pdfium
+  const ptr = rt.wasmExports.malloc(bytes.length)
+  rt.HEAPU8.set(bytes, ptr)
+  const doc = pdfium.FPDF_LoadMemDocument(ptr, bytes.length, '')
+  try {
+    const p = pdfium.FPDF_LoadPage(doc, page)
+    const tp = pdfium.FPDFText_LoadPage(p)
+    const n = pdfium.FPDFText_CountChars(tp)
+    const buf = rt.wasmExports.malloc((n + 1) * 2)
+    rt.HEAPU8.fill(0, buf, buf + (n + 1) * 2)
+    if (n > 0) pdfium.FPDFText_GetText(tp, 0, n, buf)
+    const t = rt.UTF16ToString(buf).replace(/\s+/g, ' ').trim()
+    rt.wasmExports.free(buf)
+    pdfium.FPDFText_ClosePage(tp)
+    pdfium.FPDF_ClosePage(p)
+    return t
+  } finally {
+    pdfium.FPDF_CloseDocument(doc)
+    rt.wasmExports.free(ptr)
+  }
+}
+
+/**
+ * No security handler in the trailer, for pdf-lib (which would refuse to load it otherwise) and
+ * PDFium. (PDFium's rewrite keeps the old /Encrypt dictionary, and with the object-stream layout the
+ * old cross-reference stream, as unreferenced objects: nothing reads them, and they hold only the
+ * password check values, never content.)
+ */
+async function unencrypted(bytes: Uint8Array): Promise<boolean> {
+  const lib = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false })
+  const rt = pdfium.pdfium
+  const ptr = rt.wasmExports.malloc(bytes.length)
+  rt.HEAPU8.set(bytes, ptr)
+  const doc = pdfium.FPDF_LoadMemDocument(ptr, bytes.length, '')
+  const rev = pdfium.FPDF_GetSecurityHandlerRevision(doc)
+  pdfium.FPDF_CloseDocument(doc)
+  rt.wasmExports.free(ptr)
+  return !lib.isEncrypted && rev === -1
+}
+
+const LAYOUTS = ['classic', 'objstm'] as const
+/** Modify + extract granted, nothing else. */
+const P_MODIFY_EXTRACT = P_NONE | RIGHT.modify | RIGHT.extract
+
+describe('unlockOwnerProtected: every cipher, both layouts', () => {
+  for (const layout of LAYOUTS)
+    it.each(REVISIONS)(
+      `R%i, ${layout} layout: decrypted, same content, no ciphertext`,
+      async (R) => {
+        const f = encryptedDoc(R, { layout, P: P_MODIFY_EXTRACT })
+        // pdf.js sees the encryption of the input (what loadSource keys on).
+        expect((await pdfjsView(f.bytes)).filter).toBe('Standard')
+        const r = unlockOwnerProtected(pdfium, f.bytes)
+        if (!r.ok) throw new Error(`unlock failed: ${r.reason}`)
+        expect(r.revision).toBe(R)
+        expect(r.rawP).toBe(P_MODIFY_EXTRACT)
+        const out = r.bytes
+        expect(await unencrypted(out)).toBe(true)
+        expect(cipherWindowsFound(out, f.cipher)).toBe(0)
+        if (layout === 'objstm') expect(holdsText(out, '/ObjStm')).toBe(false) // expanded
+        const view = await pdfjsView(out)
+        expect(view.filter).toBeNull()
+        expect(view.text).toEqual(f.text)
+        expect(view.title).toBe(f.title)
+        expect(view.perms).toBeNull() // pdf.js: no restrictions on an unencrypted file
+        f.text.forEach((t, i) => expect(pdfiumText(out, i)).toBe(t))
+      }
+    )
+
+  it.each([4, 6] as const)('R%i with /EncryptMetadata false', async (R) => {
+    const f = encryptedDoc(R, { encryptMetadata: false })
+    const r = unlockOwnerProtected(pdfium, f.bytes)
+    if (!r.ok) throw new Error(`unlock failed: ${r.reason}`)
+    const view = await pdfjsView(r.bytes)
+    expect(view.text).toEqual(f.text)
+    expect(view.title).toBe(f.title)
+    expect(await unencrypted(r.bytes)).toBe(true)
+    expect(holdsText(r.bytes, `SECRETENC-XMP-R${R}`)).toBe(true)
+    expect(cipherWindowsFound(r.bytes, f.cipher)).toBe(0)
+  })
+
+  it.each([4, 6] as const)(
+    'R%i with an /Identity stream filter: pdf.js opens it, PDFium does not',
+    async (R) => {
+      // StmF /Identity with StrF /StdCF: valid, but PDFium requires StmF = StrF (error 4, as for a
+      // password) [measured]. The unlock fails, so loadSource keeps it view-only (below).
+      const f = encryptedDoc(R, { identityStreams: true })
+      expect((await pdfjsView(f.bytes)).text).toEqual(f.text)
+      expect(unlockOwnerProtected(pdfium, f.bytes)).toMatchObject({ ok: false, reason: 'load' })
+    }
+  )
+
+  it('reads /P exactly for every permission word (FPDF_GetDocUserPermissions)', () => {
+    const words = [P_NONE, P_ALL, P_NONE | RIGHT.print, P_MODIFY_EXTRACT, P_NONE | RIGHT.assemble]
+    for (const R of REVISIONS)
+      for (const P of words) {
+        const r = unlockOwnerProtected(pdfium, encryptedDoc(R, { P, pages: 1 }).bytes)
+        expect(r.ok && r.rawP).toBe(P)
+      }
+  })
+
+  it('an EMPTY owner password still reports /P (stricter than Acrobat, deliberate)', () => {
+    const r = unlockOwnerProtected(pdfium, encryptedDoc(6, { owner: '', P: P_NONE }).bytes)
+    expect(r.ok && r.rawP).toBe(P_NONE)
+  })
+
+  it('a user password cannot be unlocked (PDFium error 4)', () => {
+    for (const R of REVISIONS)
+      expect(unlockOwnerProtected(pdfium, encryptedDoc(R, { user: 'u' }).bytes)).toEqual({
+        ok: false,
+        reason: 'load',
+        code: 4
+      })
+  })
+
+  it('fails closed, and never saves, when PDFium sees no security handler', () => {
+    const save = vi.spyOn(pdfium, 'FPDF_SaveAsCopy')
+    const blind = new Proxy(pdfium, {
+      get: (t, k) => (k === 'FPDF_GetSecurityHandlerRevision' ? () => -1 : Reflect.get(t, k))
+    }) as unknown as PdfiumModule
+    expect(unlockOwnerProtected(blind, encryptedDoc(3).bytes)).toEqual({
+      ok: false,
+      reason: 'not-encrypted'
+    })
+    expect(save).not.toHaveBeenCalled()
+    save.mockRestore()
+  })
+
+  it('fails closed when the rewrite does not come out decrypted', () => {
+    // A module whose "remove security" save keeps the security handler (flags 3 → 2).
+    const keeps = new Proxy(pdfium, {
+      get: (t, k) =>
+        k === 'FPDF_SaveAsCopy'
+          ? (doc: number, fw: number) => t.FPDF_SaveAsCopy(doc, fw, 2)
+          : Reflect.get(t, k)
+    }) as unknown as PdfiumModule
+    expect(unlockOwnerProtected(keeps, encryptedDoc(6).bytes)).toEqual({
+      ok: false,
+      reason: 'verify'
+    })
+  })
+})
+
+describe('normalizeRights', () => {
+  it('R3+ keeps the permission bits as they are', () => {
+    expect(normalizeRights(P_ALL, 3)).toBe(ALL_RIGHTS)
+    expect(normalizeRights(P_NONE, 6)).toBe(0)
+    expect(normalizeRights(P_NONE | RIGHT.assemble, 4)).toBe(RIGHT.assemble)
+    expect(normalizeRights(P_MODIFY_EXTRACT, 6)).toBe(RIGHT.modify | RIGHT.extract)
+  })
+
+  it('R2 gives bits 9-12 their meaning from bits 3-6', () => {
+    const table: [number, number][] = [
+      [RIGHT.print, RIGHT.print | RIGHT.printHq],
+      [RIGHT.modify, RIGHT.modify | RIGHT.assemble],
+      [RIGHT.extract, RIGHT.extract | RIGHT.access],
+      [RIGHT.annotate, RIGHT.annotate | RIGHT.fill]
+    ]
+    for (const [bit, rights] of table) expect(normalizeRights(P_NONE | bit, 2)).toBe(rights)
+    // Bits 9-12 written into an R2 /P mean nothing.
+    expect(normalizeRights(P_NONE | RIGHT.assemble | RIGHT.fill, 2)).toBe(0)
+    expect(normalizeRights(P_ALL, 2)).toBe(ALL_RIGHTS)
+  })
+})
+
+const prot = (rights: number, readable = true): SourceProtection => ({
+  revision: 6,
+  rawP: P_NONE | rights,
+  rights,
+  readable
+})
+
+function docWith(name: string, protection?: SourceProtection): DocEntry {
+  const source = { id: name, bytes: new Uint8Array(), pdf: null as never } as PdfSource
+  if (protection) source.protection = protection
+  return { id: name, name, pages: [{ id: `${name}-p`, source, pageIndex: 0, width: 1, height: 1 }] }
+}
+
+describe('the export gate (no re-encryption: unrestricted sources only)', () => {
+  it('lets unprotected and fully permitted sources through, for every kind', () => {
+    for (const kind of ['pdf', 'pdfx', 'zip', 'sign'] as const) {
+      expect(exportRefusal([docWith('A')], kind)).toBeNull()
+      expect(exportRefusal([docWith('A'), docWith('B', prot(ALL_RIGHTS))], kind)).toBeNull()
+      // "Extract for accessibility" alone missing removes nothing "extract" does not grant.
+      expect(exportRefusal([docWith('B', prot(ALL_RIGHTS & ~RIGHT.access))], kind)).toBeNull()
+    }
+  })
+
+  it('refuses any restricted source, naming its document and what is restricted', () => {
+    const docs = [docWith('Mine'), docWith('Contract', prot(RIGHT.modify | RIGHT.extract))]
+    expect(exportRefusal(docs, 'pdf')?.message).toBe(
+      '“Contract” is protected: its permissions don’t allow printing, rearranging pages and comments and form filling, and PDFx can’t yet save a copy that keeps those restrictions.'
+    )
+    expect(exportRefusal([docWith('Locked', prot(0))], 'zip')?.message).toContain(
+      'don’t allow printing, copying text, changes and comments and form filling'
+    )
+    expect(exportRefusal([docWith('C', prot(ALL_RIGHTS & ~RIGHT.printHq))], 'sign')?.message).toContain('allow high-quality printing,') // prettier-ignore
+    const fillOnly = RIGHT.print | RIGHT.printHq | RIGHT.extract | RIGHT.modify | RIGHT.fill
+    expect(exportRefusal([docWith('D', prot(fillOnly))], 'pdf')?.message).toContain(
+      'allow rearranging pages and comments,'
+    )
+  })
+
+  it('refuses a source PDFx could not decrypt', () => {
+    expect(exportRefusal([docWith('Odd', prot(ALL_RIGHTS, false))], 'pdfx')?.message).toBe(
+      '“Odd” is protected, and PDFx couldn’t prepare it for export.'
+    )
+  })
+
+  it('the build backstop throws ProtectedSourceError on the same pages', () => {
+    expect(() => assertExportable([{}, { protection: prot(ALL_RIGHTS) }])).not.toThrow()
+    expect(() => assertExportable([{ protection: prot(RIGHT.modify) }])).toThrow(
+      ProtectedSourceError
+    )
+    expect(() => assertExportable([{ protection: prot(ALL_RIGHTS, false) }])).toThrow(
+      ProtectedSourceError
+    )
+  })
+
+  it('isUnrestricted / ocrPermitted', () => {
+    expect(isUnrestricted(undefined)).toBe(true)
+    expect(isUnrestricted(prot(ALL_RIGHTS))).toBe(true)
+    expect(isUnrestricted(prot(RIGHT.modify))).toBe(false)
+    // OCR parity with 1.1.4: every protected source stays `protected` (no plaintext is sent).
+    expect(ocrPermitted(undefined)).toBe(true)
+    expect(ocrPermitted(prot(ALL_RIGHTS))).toBe(false)
+  })
+})
+
+describe('loadSource decrypts an owner-password source once, at open', () => {
+  it.each([3, 6] as Revision[])(
+    'R%i: plaintext bytes, a reopened pdf.js, the protection',
+    async (R) => {
+      const f = encryptedDoc(R, { P: P_MODIFY_EXTRACT, pages: 3 })
+      const { source, sizes } = await loadSource(f.bytes)
+      expect(unlockInWorker).toHaveBeenCalledTimes(1)
+      expect(source.protection).toEqual({
+        revision: R,
+        rawP: P_MODIFY_EXTRACT,
+        rights: RIGHT.modify | RIGHT.extract,
+        readable: true
+      })
+      expect(source.bytes).not.toBe(f.bytes)
+      expect(cipherWindowsFound(source.bytes, f.cipher)).toBe(0)
+      expect(await unencrypted(source.bytes)).toBe(true)
+      expect(sizes).toHaveLength(3)
+      const info = (await source.pdf.getMetadata()).info as Record<string, unknown>
+      expect(info.EncryptFilterName).toBeNull()
+      const tc = await (await source.pdf.getPage(2)).getTextContent()
+      expect(tc.items.map((it) => ('str' in it ? it.str : '')).join('')).toBe(f.text[1])
+      await source.pdf.destroy()
+    }
+  )
+
+  it("never destroys a pdf.js document (that would tear down the app's shared worker port)", async () => {
+    // Every document shares main.tsx's GlobalWorkerOptions.workerPort, and PDFDocumentProxy
+    // destroy() also destroys the PDFWorker pdf.js caches for that port (source.ts `release`).
+    const probe = await getDocument({ data: encryptedDoc(0).bytes, verbosity: 0 }).promise
+    const proto = Object.getPrototypeOf(probe) as { destroy(): Promise<void> }
+    await probe.destroy()
+    const destroy = vi.spyOn(proto, 'destroy')
+    const { source } = await loadSource(encryptedDoc(6, { layout: 'objstm', P: P_ALL }).bytes)
+    vi.mocked(unlockInWorker).mockResolvedValueOnce({ ok: true, bytes: encryptedDoc(0, { pages: 1 }).bytes, revision: 6, rawP: P_ALL }) // prettier-ignore
+    await loadSource(encryptedDoc(6).bytes) // the rejected-reopen path releases one too
+    expect(destroy).not.toHaveBeenCalled()
+    destroy.mockRestore()
+    expect(source.pdf.numPages).toBe(2)
+    await source.pdf.destroy()
+  })
+
+  it('an unencrypted file is never unlocked and carries no protection', async () => {
+    const { source } = await loadSource(encryptedDoc(0).bytes)
+    expect(unlockInWorker).not.toHaveBeenCalled()
+    expect(source.protection).toBeUndefined()
+    await source.pdf.destroy()
+  })
+
+  it('a failed unlock leaves the original bytes, view-only', async () => {
+    vi.mocked(unlockInWorker).mockResolvedValue({ ok: false, reason: 'too-large' })
+    const f = encryptedDoc(6)
+    const { source } = await loadSource(f.bytes)
+    expect(source.bytes).toBe(f.bytes)
+    expect(source.protection).toEqual({ revision: -1, rawP: 0, rights: 0, readable: false })
+    expect(source.pdf.numPages).toBe(2) // still viewable through pdf.js
+    await source.pdf.destroy()
+  })
+
+  it('a "decrypted" document with another page count is not trusted', async () => {
+    const other = encryptedDoc(0, { pages: 1 }).bytes
+    vi.mocked(unlockInWorker).mockResolvedValue({
+      ok: true,
+      bytes: other,
+      revision: 6,
+      rawP: P_ALL
+    })
+    const f = encryptedDoc(6)
+    const { source } = await loadSource(f.bytes)
+    expect(source.bytes).toBe(f.bytes)
+    expect(source.protection?.readable).toBe(false)
+    await source.pdf.destroy()
+  })
+
+  it('a "decrypted" document pdf.js still sees as encrypted is not trusted', async () => {
+    const still = encryptedDoc(3).bytes
+    vi.mocked(unlockInWorker).mockResolvedValue({
+      ok: true,
+      bytes: still,
+      revision: 3,
+      rawP: P_ALL
+    })
+    const { source } = await loadSource(encryptedDoc(3).bytes)
+    expect(source.protection?.readable).toBe(false)
+    await source.pdf.destroy()
+  })
+
+  it('a file pdf.js opens but PDFium cannot decrypt opens view-only', async () => {
+    const f = encryptedDoc(6, { identityStreams: true })
+    const { source } = await loadSource(f.bytes)
+    expect(source.bytes).toBe(f.bytes)
+    expect(source.protection?.readable).toBe(false)
+    expect(exportRefusal([{ id: 'd', name: 'Odd', pages: [{ id: 'p', source, pageIndex: 0, width: 1, height: 1 }] }], 'pdf')).not.toBeNull() // prettier-ignore
+    await source.pdf.destroy()
+  })
+
+  it('a user-password file is refused with PasswordRequiredError (pdf.js PasswordException)', async () => {
+    await expect(loadSource(encryptedDoc(6, { user: 'u' }).bytes)).rejects.toBeInstanceOf(
+      PasswordRequiredError
+    )
+    expect(unlockInWorker).not.toHaveBeenCalled()
+  })
+
+  it('a public-key (/Adobe.PubSec) file is refused with UnsupportedProtectionError', async () => {
+    const bytes = writePdf(
+      [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>',
+        '<< /Filter /Adobe.PubSec /SubFilter /adbe.pkcs7.s5 /V 4 /R 4 /Recipients [<00>] >>'
+      ],
+      ' /Encrypt 4 0 R /ID [<00112233445566778899aabbccddeeff> <00112233445566778899aabbccddeeff>]'
+    )
+    await expect(loadSource(bytes)).rejects.toBeInstanceOf(UnsupportedProtectionError)
+  })
+})
+
+describe('the import flashes say why a protected file did not open', () => {
+  it('a password, an unsupported handler, anything else', async () => {
+    const pw = await loadSource(encryptedDoc(3, { user: 'u' }).bytes).catch((e: unknown) => e)
+    expect(withProtectionFailure('Could not open a.pdf', pw)).toBe(
+      'Could not open a.pdf: it needs a password to open, which PDFx doesn’t support yet'
+    )
+    expect(withProtectionFailure('Could not paste', new UnsupportedProtectionError('x'))).toBe(
+      'Could not paste: it is protected in a way PDFx can’t open yet'
+    )
+    expect(withProtectionFailure('Could not add files', new Error('Invalid PDF'))).toBe(
+      'Could not add files'
+    )
+  })
+})

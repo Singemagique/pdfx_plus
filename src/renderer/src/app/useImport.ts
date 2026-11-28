@@ -1,6 +1,11 @@
 import { useCallback, useEffect } from 'react'
 import { findConverter } from '../pdfx/convert'
-import { importIntoDocs, loadIncomingPages } from '../pdfx/source'
+import {
+  importIntoDocs,
+  loadIncomingPages,
+  protectionFailure,
+  withProtectionFailure
+} from '../pdfx/source'
 import type { ImportedMirror } from '../pdfx/mirror'
 import type { IntegrityComparison } from '../pdfx/canonicalize'
 import { dedupeNames } from './names'
@@ -62,6 +67,8 @@ export function useImport(
       if (files.length === 0) return
       setBusy(true)
       const failed: string[] = []
+      /** Why the protected ones failed (a password is needed, …), by file name. */
+      const why = new Map<string, string>()
       for (const file of files) {
         try {
           const conv = findConverter(file.name, file.data)
@@ -77,10 +84,17 @@ export function useImport(
         } catch (error) {
           console.error(`Failed to import ${file.name}`, error)
           failed.push(file.name)
+          const reason = protectionFailure(error)
+          if (reason) why.set(file.name, reason)
         }
       }
       setBusy(false)
-      if (failed.length > 0) flash(`Could not open ${failed.join(', ')}`)
+      if (failed.length === 1 && why.has(failed[0]))
+        flash(`Could not open ${failed[0]}: ${why.get(failed[0])}`)
+      else if (failed.length > 0)
+        flash(
+          `Could not open ${failed.join(', ')}${why.size ? ' (password-protected PDFs aren’t supported yet)' : ''}`
+        )
     },
     [flash, setBusy, setDocs, loadEditState]
   )
@@ -108,7 +122,7 @@ export function useImport(
         appendPagesToDoc(docId, await loadIncomingPages(files, ref))
       } catch (error) {
         console.error('Add page failed', error)
-        flash('Could not add pages')
+        flash(withProtectionFailure('Could not add pages', error))
       } finally {
         setBusy(false)
       }
@@ -138,7 +152,7 @@ export function useImport(
         }
       } catch (error) {
         console.error('Drop failed', error)
-        flash('Could not add files')
+        flash(withProtectionFailure('Could not add files', error))
       } finally {
         setBusy(false)
       }
