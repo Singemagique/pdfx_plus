@@ -32,7 +32,7 @@ export interface PageRunOptions {
   noSmooth1Bit?: boolean
   /** Ask for the adaptive pass (default true). */
   adaptive?: boolean
-  /** PROTOTYPE: never split a pass (the 1.1.4 path, for the bench's A/B). */
+  /** Never split a pass (the 1.1.4 path: the other side of the units A/B gates). */
   noUnits?: boolean
   /** Return every recognition's hOCR and input record (the replay recorder). */
   record?: boolean

@@ -31,8 +31,10 @@ export const ENGINE_ID = 'tess-lstm/core-7.0.0/simd/fork-2a9c1c4'
  * parse, the filter or the mapping changes what a page yields (it is part of configHash).
  * 2: PR6 (preprocessing, orientation, deskew, retries, the adaptive pass, the refit size factor,
  * the missed-space split).
+ * 3: 1.1.5 (a dense PSM 3 pass is split along Tesseract's own layout into units read apart:
+ * unit-plan.ts).
  */
-export const PIPELINE_VERSION = 2
+export const PIPELINE_VERSION = 3
 
 /** OEM_LSTM_ONLY: the simd-lstm build has no legacy engine. */
 export const OEM_LSTM_ONLY = 1
@@ -109,11 +111,14 @@ export interface TessApi {
   Recognize(monitor: null): number
   GetHOCRText(page: number): string
   End(): void
-  /** PROTOTYPE: layout only (PSM from the variables); a later Recognize reuses it. */
+  /**
+   * Page layout only (the PSM from the variables): blocks and text lines, no recognition. A
+   * `Recognize` right after it on the same image reuses that layout instead of finding it again.
+   */
   AnalyseLayout?(mergeSimilarWords: boolean): PageIteratorApi | null
 }
 
-/** PROTOTYPE: the PageIterator surface the unit planner reads. */
+/** The PageIterator surface `Tess.layout` reads (RIL 0 = block, 2 = text line). */
 export interface PageIteratorApi {
   Begin(): void
   Next(level: number): boolean
@@ -129,6 +134,7 @@ export interface TessModule {
     unlink(path: string): void
   }
   TessBaseAPI: new () => TessApi
+  /** Glue exports `Tess.layout` needs (BoundingBox's out-parameters, the iterator's delete). */
   _malloc?(n: number): number
   _free?(p: number): void
   getValue?(ptr: number, type: string): number
@@ -220,11 +226,21 @@ export function encodePgm(img: GrayImage): Uint8Array {
   return out
 }
 
-interface Box4 {
+/** A box in image pixels, x1/y1 exclusive (Tesseract's BoundingBox). */
+export interface LayoutBox {
   x0: number
   y0: number
   x1: number
   y1: number
+}
+
+/** One block of `Tess.layout`, in Tesseract's reading order, with its text lines in order. */
+export interface LayoutBlock {
+  /** Tesseract's PolyBlockType (1 = flowing text, 6 = table, 12 = horizontal rule, ...). */
+  type: number
+  box: LayoutBox
+  /** Text lines; a non-text block (rule, image, table) reports its own box as one "line". */
+  lines: LayoutBox[]
 }
 
 export interface TessRecognition {
@@ -237,9 +253,17 @@ export interface Tess {
   readonly langs: readonly string[]
   /** Run one recognition pass over `img` and return its hOCR. Throws TessError. */
   recognize(img: GrayImage, params: TessParams): TessRecognition
-  /** PROTOTYPE: AnalyseLayout on `img`: blocks (type, box) with their text lines, in order. */
-  layout(img: GrayImage, params: TessParams): { type: number; box: Box4; lines: Box4[] }[]
-  /** PROTOTYPE: Recognize the image `layout` analysed, reusing that layout. */
+  /**
+   * AnalyseLayout on `img` with `params` (the pass's PSM): its blocks and text lines, in reading
+   * order; null when AnalyseLayout gave no iterator (nothing to reuse then). The image and its
+   * layout stay loaded for `recognizeLaidOut` (the PGM file itself is unlinked). Throws TessError.
+   */
+  layout(img: GrayImage, params: TessParams): LayoutBlock[] | null
+  /**
+   * Recognize the image the LAST call (`layout`) analysed, reusing its layout: the same hOCR as
+   * `recognize(img, params)` [measured, lane speed E3]. Throws unless the previous call on this
+   * engine was a successful `layout` (any other call in between loads another image).
+   */
   recognizeLaidOut(): TessRecognition
   /** Bytes of WASM linear memory (it only ever grows). */
   heapBytes(): number
@@ -379,6 +403,51 @@ export async function createTess(deps: TessCoreDeps, langs: readonly string[]): 
   }
   call(() => api.SetVariable('debug_file', '/dev/null'))
 
+  // The layout invariant: `recognizeLaidOut` reads whatever image and layout the API holds, so it
+  // is only valid straight after a successful `layout`. Every call bumps `op`; `layout` records
+  // the op it ended with.
+  let op = 0
+  let laidOutAt = -1
+  // BoundingBox's four int out-parameters, allocated once per engine (freed by `end`).
+  let scratch = 0
+  const setImage = (img: GrayImage, params: TessParams): void => {
+    const pgm = encodePgm(img)
+    for (const [k, v] of Object.entries(params))
+      if (!api.SetVariable(k, String(v))) throw new TessError('params', `${k} rejected`)
+    m.FS.writeFile('/input', pgm)
+    try {
+      api.SetImageFile(1, 0)
+    } finally {
+      try {
+        m.FS.unlink('/input')
+      } catch {
+        // already gone
+      }
+    }
+  }
+  /** Recognize on whatever is loaded, then its hOCR (rc ≠ 0 and empty hOCR are failures). */
+  const recognizeLoaded = (mark: number): TessRecognition => {
+    const hocr = call(() => {
+      const r = api.Recognize(null)
+      const out = r === 0 ? api.GetHOCRText(0) : ''
+      if (r !== 0) {
+        // PR0b: a WASM OOM is rc −1 with empty text; any non-zero rc is treated the same way.
+        broken = true
+        throw new TessError('oom', `Recognize returned ${r}`)
+      }
+      return out
+    })
+    const lines = ring.since(mark)
+    if (hocr.length === 0) {
+      broken = true
+      throw new TessError(
+        lines.some((l) => ALLOC_FAILURE_RE.test(l)) ? 'oom' : 'empty',
+        'empty hOCR'
+      )
+    }
+    return { hocr, stderrLines: lines.length }
+  }
+
   return {
     langs: [...langs],
     get broken() {
@@ -389,6 +458,8 @@ export async function createTess(deps: TessCoreDeps, langs: readonly string[]): 
     },
     heapBytes: () => (memory ? memory.buffer.byteLength : 0),
     recognize(img, params) {
+      op++
+      laidOutAt = -1
       const pgm = encodePgm(img)
       const mark = ring.mark()
       const hocr = call(() => {
@@ -421,67 +492,59 @@ export async function createTess(deps: TessCoreDeps, langs: readonly string[]): 
       return { hocr, stderrLines: lines.length }
     },
     layout(img, params) {
-      const pgm = encodePgm(img)
-      return call(() => {
-        for (const [k, v] of Object.entries(params))
-          if (!api.SetVariable(k, String(v))) throw new TessError('params', `${k} rejected`)
-        m.FS.writeFile('/input', pgm)
-        api.SetImageFile(1, 0)
-        const it = api.AnalyseLayout!(false)
-        const out: { type: number; box: Box4; lines: Box4[] }[] = []
-        if (!it || it === m.NULL) return out
-        const p = m._malloc!(16)
-        const box = (level: number): Box4 | null =>
-          it.BoundingBox(level, p, p + 4, p + 8, p + 12)
-            ? {
-                x0: m.getValue!(p, 'i32'),
-                y0: m.getValue!(p + 4, 'i32'),
-                x1: m.getValue!(p + 8, 'i32'),
-                y1: m.getValue!(p + 12, 'i32')
-              }
-            : null
-        it.Begin()
-        do {
-          if (it.IsAtBeginningOf(0)) {
-            const b = box(0)
-            if (b) out.push({ type: it.BlockType(), box: b, lines: [] })
-          }
-          const l = box(2)
-          if (l && out.length > 0) out[out.length - 1].lines.push(l)
-        } while (it.Next(2))
-        m.destroy!(it)
-        m._free!(p)
-        return out
+      op++
+      laidOutAt = -1
+      const out = call((): LayoutBlock[] | null => {
+        const glue = m as Required<TessModule>
+        if (!api.AnalyseLayout || !glue._malloc || !glue.getValue || !glue.destroy)
+          throw new TessError('params', 'AnalyseLayout is not exported')
+        setImage(img, params)
+        const it = api.AnalyseLayout(false)
+        if (!it || it === glue.NULL) return null
+        try {
+          if (!scratch) scratch = glue._malloc(16)
+          const p = scratch
+          const box = (level: number): LayoutBox | null =>
+            it.BoundingBox(level, p, p + 4, p + 8, p + 12)
+              ? {
+                  x0: glue.getValue(p, 'i32'),
+                  y0: glue.getValue(p + 4, 'i32'),
+                  x1: glue.getValue(p + 8, 'i32'),
+                  y1: glue.getValue(p + 12, 'i32')
+                }
+              : null
+          const blocks: LayoutBlock[] = []
+          it.Begin()
+          do {
+            if (it.IsAtBeginningOf(0)) {
+              const b = box(0)
+              if (b) blocks.push({ type: it.BlockType(), box: b, lines: [] })
+            }
+            const l = box(2)
+            if (l && blocks.length > 0) blocks[blocks.length - 1].lines.push(l)
+          } while (it.Next(2))
+          return blocks
+        } finally {
+          glue.destroy(it)
+        }
       })
+      // A page AnalyseLayout found nothing on is recognised afresh, never "reused".
+      if (out !== null) laidOutAt = op
+      return out
     },
     recognizeLaidOut() {
-      const mark = ring.mark()
-      const hocr = call(() => {
-        const r = api.Recognize(null)
-        const out = r === 0 ? api.GetHOCRText(0) : ''
-        try {
-          m.FS.unlink('/input')
-        } catch {
-          // already gone
-        }
-        if (r !== 0) {
-          broken = true
-          throw new TessError('oom', `Recognize returned ${r}`)
-        }
-        return out
-      })
-      const lines = ring.since(mark)
-      if (hocr.length === 0) {
-        broken = true
-        throw new TessError('empty', 'empty hOCR')
-      }
-      return { hocr, stderrLines: lines.length }
+      if (laidOutAt !== op) throw new Error('recognizeLaidOut without a fresh layout')
+      op++
+      laidOutAt = -1
+      return recognizeLoaded(ring.mark())
     },
     end() {
       if (ended) return
       ended = true
       if (broken) return
       try {
+        if (scratch) m._free?.(scratch)
+        scratch = 0
         api.End()
       } catch (e) {
         if (isExitStatus(e)) resetExitCode()

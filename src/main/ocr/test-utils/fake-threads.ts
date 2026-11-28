@@ -164,8 +164,47 @@ export type RecognizeScript = (
   thread: FakeRecognizer
 ) => FromRecognize | 'hang' | 'crash'
 
+export type UnitMsg = Extract<ToRecognize, { type: 'unit' }>
+export type UnitsDoneMsg = Extract<ToRecognize, { type: 'units-done' }>
+/** What a scripted thread does with one unit: a reply, 'hang' or 'crash'. */
+export type UnitScript = (msg: UnitMsg, thread: FakeRecognizer) => FromRecognize | 'hang' | 'crash'
+/** What a page waiting for its units does when they come back (default: its result). */
+export type UnitsDoneScript = (
+  msg: UnitsDoneMsg,
+  job: RecognizeMsg,
+  thread: FakeRecognizer
+) => FromRecognize | 'hang' | 'crash'
+
+/** A unit read: hOCR `u<index>`. */
+export function unitRead(msg: UnitMsg, thread: FakeRecognizer): FromRecognize {
+  return {
+    type: 'unit-result',
+    taskId: msg.taskId,
+    batch: msg.batch,
+    index: msg.index,
+    hocr: `u${msg.index}`,
+    stderrLines: 0,
+    tripwire: thread.tripwire
+  }
+}
+
+/** A page's `units` message: `n` units of 10 × 10 px in one shared buffer (batch 1). */
+export function unitsOf(msg: RecognizeMsg, n: number, batch = 1): FromRecognize {
+  return {
+    type: 'units',
+    taskId: msg.taskId,
+    batch,
+    data: new SharedArrayBuffer(100 * n),
+    units: Array.from({ length: n }, (_, i) => ({ offset: 100 * i, width: 10, height: 10 })),
+    recipe: { thresholding: 0, dpi: msg.dpi },
+    tripwire: 0
+  }
+}
+
 export class FakeRecognizer extends FakeWorker<ToRecognize, FromRecognize> {
   readonly jobs: RecognizeMsg[] = []
+  readonly units: UnitMsg[] = []
+  readonly unitsDone: UnitsDoneMsg[] = []
   initModule: EngineAssets | null = null
   /** The languages each `add-data` message brought (PR9). */
   readonly addedData: string[][] = []
@@ -174,7 +213,9 @@ export class FakeRecognizer extends FakeWorker<ToRecognize, FromRecognize> {
   constructor(
     private readonly script: RecognizeScript,
     /** Take a while to start (a real engine needs 0.1–0.25 s): ready only on `releaseReady()`. */
-    private readonly holdReady = false
+    private readonly holdReady = false,
+    private readonly unitScript: UnitScript = unitRead,
+    private readonly doneScript: UnitsDoneScript = (_m, job, t) => recognized(job, t)
   ) {
     super()
   }
@@ -190,7 +231,22 @@ export class FakeRecognizer extends FakeWorker<ToRecognize, FromRecognize> {
       this.addedData.push(Object.keys(msg.data))
       return
     }
-    if (msg.type !== 'recognize') return
+    if (msg.type === 'unit') {
+      this.units.push(msg)
+      const out = this.unitScript(msg, this)
+      if (out === 'crash') this.crash(new Error('recognize thread died on a unit'))
+      else if (out !== 'hang') this.reply(out)
+      return
+    }
+    if (msg.type === 'units-done') {
+      this.unitsDone.push(msg)
+      const job = this.jobs.find((j) => j.taskId === msg.taskId)
+      if (!job) return
+      const out = this.doneScript(msg, job, this)
+      if (out === 'crash') this.crash(new Error('recognize thread died'))
+      else if (out !== 'hang') this.reply(out)
+      return
+    }
     this.jobs.push(msg)
     const out = this.script(msg, this)
     if (out === 'crash') this.crash(new Error('recognize thread died'))
@@ -337,6 +393,10 @@ export interface HarnessOptions {
   tripwire?: () => number
   /** Recognize threads only say ready when the test calls `releaseReady()`. */
   holdRecognizeReady?: boolean
+  /** What a recognize thread does with a unit (default: reads it, `u<index>`). */
+  unit?: UnitScript
+  /** What a page does when its units come back (default: its result). */
+  unitsDone?: UnitsDoneScript
   /** See FakeRaster: what a counted open of a source does instead of `opened`. */
   rasterOpen?: (src: string, thread: FakeRaster) => FromRaster | 'crash' | undefined
   /** What a raster thread does with a triage chunk (default: every page `scanned`). */
@@ -371,7 +431,9 @@ export function harness(opts: HarnessOptions = {}): Harness {
     spawnRecognize: () => {
       const r = new FakeRecognizer(
         opts.recognize ?? ((m, t) => recognized(m, t)),
-        opts.holdRecognizeReady
+        opts.holdRecognizeReady,
+        opts.unit,
+        opts.unitsDone
       )
       recognizers.push(r)
       return r

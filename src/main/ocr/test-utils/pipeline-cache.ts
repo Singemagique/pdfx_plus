@@ -16,7 +16,12 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { join } from 'node:path'
 import { strFromU8, strToU8, unzlibSync, zlibSync } from 'fflate'
 
-import { PIPELINE_VERSION, encodePgm, type TessParams } from '../../../shared/ocr/engine/tess-core'
+import {
+  PIPELINE_VERSION,
+  encodePgm,
+  type LayoutBlock,
+  type TessParams
+} from '../../../shared/ocr/engine/tess-core'
 import type { GrayImage } from '../../../shared/ocr/engine/types'
 import { CACHE_DIR } from '../../../shared/ocr/test-utils/ocr-replay'
 import { fnv1a, recognizePage, recognizeRawPass1 } from '../process/recognize-core'
@@ -32,6 +37,8 @@ export interface PipelineSpec {
   langs: string[]
   /** The page's edit rotation (the request's), when it has one. */
   editRotation?: 0 | 90 | 180 | 270
+  /** Read on the 1.1.4 path, never split (the units A/B's other side). */
+  noUnits?: boolean
 }
 
 export interface PipelineEntry {
@@ -42,6 +49,8 @@ export interface PipelineEntry {
   recognitions: Array<{
     phase: 'first' | 'adaptive'
     id: string
+    /** recognize-core RecognitionRecord.kind (absent: a Recognize). */
+    kind?: 'layout' | 'laid-out'
     params: TessParams
     width: number
     height: number
@@ -119,6 +128,7 @@ export function writePipelineEntry(
     recognitions: recognitions.map((r) => ({
       phase: r.phase,
       id: r.id,
+      ...(r.kind ? { kind: r.kind } : {}),
       params: r.params,
       width: r.width,
       height: r.height,
@@ -139,24 +149,39 @@ export function writePipelineEntry(
  */
 export function replayRecognizer(entry: PipelineEntry): Recognizer & { remaining(): number } {
   let k = 0
+  /** The next recording, after checking it is a `kind` call on exactly this input. */
+  const take = (
+    kind: 'layout' | 'laid-out' | undefined,
+    img: GrayImage | null,
+    params: TessParams | null
+  ): string => {
+    const r = entry.recognitions[k]
+    if (!r) throw new Error(`${entry.spec.id}: recognition ${k} was never recorded`)
+    const want = img
+      ? { kind: r.kind, params: r.params, width: r.width, height: r.height, fnv: r.fnv }
+      : { kind: r.kind }
+    const got = img
+      ? { kind, params, width: img.width, height: img.height, fnv: fnv1a(img.data) }
+      : { kind }
+    if (JSON.stringify(got) !== JSON.stringify(want))
+      throw new Error(
+        `${entry.spec.id}: recognition ${k} (${r.id}) differs from the recording: ` +
+          `${JSON.stringify(got)} vs ${JSON.stringify(want)}`
+      )
+    k++
+    return decodeHocr(r)
+  }
   const engine = {
-    recognize(img: GrayImage, params: TessParams): { hocr: string } {
-      const r = entry.recognitions[k]
-      if (!r) throw new Error(`${entry.spec.id}: recognition ${k} was never recorded`)
-      const want = { id: r.id, params: r.params, width: r.width, height: r.height, fnv: r.fnv }
-      const got = { id: r.id, params, width: img.width, height: img.height, fnv: fnv1a(img.data) }
-      if (JSON.stringify(got) !== JSON.stringify(want))
-        throw new Error(
-          `${entry.spec.id}: recognition ${k} input differs from the recording: ` +
-            `${JSON.stringify(got)} vs ${JSON.stringify(want)}`
-        )
-      k++
-      return { hocr: decodeHocr(r) }
-    }
+    recognize: (img: GrayImage, params: TessParams): { hocr: string } => ({
+      hocr: take(undefined, img, params)
+    }),
+    layout: (img: GrayImage, params: TessParams): LayoutBlock[] | null =>
+      JSON.parse(take('layout', img, params)) as LayoutBlock[] | null,
+    recognizeLaidOut: (): { hocr: string } => ({ hocr: take('laid-out', null, null) })
   }
   return {
     remaining: () => entry.recognitions.length - k,
-    async recognize(img, dpi, _langs, returnHocr = false, extra = {}): Promise<RecognizeReply> {
+    async recognize(img, dpi, langs, returnHocr = false, extra = {}): Promise<RecognizeReply> {
       const outcome = extra.rawPass1
         ? recognizeRawPass1(engine, img, dpi, returnHocr)
         : recognizePage(engine, img, dpi, {
@@ -165,6 +190,8 @@ export function replayRecognizer(entry: PipelineEntry): Recognizer & { remaining
             adaptive: extra.adaptive,
             prior: extra.editRotation,
             calibration: extra.calibration,
+            langs,
+            noUnits: extra.noUnits,
             now: () => 0
           })
       return { outcome, heap: 0, stderrLines: 0, tripwire: 0 }

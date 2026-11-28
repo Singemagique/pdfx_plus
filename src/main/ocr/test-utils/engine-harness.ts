@@ -1,7 +1,10 @@
 // Test-only: the REAL Tesseract engine from node_modules (the same bytes electron-builder copies to
 // resources/ocr, checked against the manifest) inside the REAL recognize thread, bundled the way
 // `?modulePath` bundles it, so tier-1 tests run the production loader, glue, data checks, pass plan
-// and hOCR parse with the thread's own network tripwire installed.
+// and hOCR parse with the thread's own network tripwire installed. A page that splits a pass into
+// units (unit-plan.ts) gets them read back on its OWN thread, in order, through the real
+// `units` / `unit` / `units-done` messages (the coordinator places them on idle threads instead;
+// the result is the same either way: the plan depends only on the page).
 
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
@@ -9,7 +12,6 @@ import { Worker } from 'node:worker_threads'
 
 import type { OcrPaths } from '../../../shared/ocr/protocol'
 import type { GrayImage } from '../../../shared/ocr/engine/types'
-import type { TessParams } from '../../../shared/ocr/engine/tess-core'
 import { threadOptions } from '../process/budget'
 import { ENGINE_CORE, ENGINE_DATA } from '../process/engine-manifest'
 import { loadEngine } from '../process/engine-node'
@@ -45,16 +47,8 @@ export type RecognizeExtra = Pick<
   'reuse' | 'adaptive' | 'rawPass1' | 'editRotation' | 'calibration' | 'noUnits'
 >
 
-/** PROTOTYPE: threads that may run each other's units when idle (shared by harnesses). */
-export interface UnitPool {
-  threads: EngineThread[]
-  busy: Set<EngineThread>
-}
-
 export interface EngineThread {
   engine: LoadedEngine
-  /** PROTOTYPE: recognise one unit as given. */
-  unit(img: GrayImage, langs: string[], params: TessParams): Promise<string>
   recognize(
     img: GrayImage,
     dpi: number,
@@ -90,10 +84,7 @@ export function disposeBundles(): void {
 }
 
 /** Start one real recognize thread with the node_modules engine. */
-export async function startEngineThread(
-  engine?: LoadedEngine,
-  pool?: UnitPool
-): Promise<EngineThread> {
+export async function startEngineThread(engine?: LoadedEngine): Promise<EngineThread> {
   const loaded = engine ?? (await loadEngine(nodeModulesEnginePaths()))
   const b = await recognizeBundle()
   // The production heap caps, plus the thread's own stdout/stderr captured (not inherited), so a test
@@ -104,67 +95,78 @@ export async function startEngineThread(
   worker.stderr.on('data', (d: Buffer) => (stdioBytes += d.length))
   let tripwire = 0
   let seq = 0
-  const waiting = new Map<number, { resolve(r: RecognizeReply): void; reject(e: Error): void }>()
-  const unitWaiting = new Map<number, { resolve(h: string): void; reject(e: Error): void }>()
-  const langsOf = new Map<number, string[]>()
-  // eslint-disable-next-line prefer-const
-  let self: EngineThread
+  const waiting = new Map<
+    number,
+    { resolve(r: RecognizeReply): void; reject(e: Error): void; langs: string[]; unitLines: number }
+  >()
+  /** The batch the thread's waiting page is having read back, one unit at a time. */
+  let batch: { msg: Extract<FromRecognize, { type: 'units' }>; hocr: string[] } | null = null
+  const nextUnit = (): void => {
+    const b = batch!
+    const i = b.hocr.length
+    const { taskId, batch: n, units, data, recipe } = b.msg
+    if (i === units.length) {
+      batch = null
+      worker.postMessage({
+        type: 'units-done',
+        taskId,
+        batch: n,
+        hocr: b.hocr
+      } satisfies ToRecognize)
+      return
+    }
+    worker.postMessage({
+      type: 'unit',
+      taskId,
+      batch: n,
+      index: i,
+      data,
+      ...units[i],
+      langs: waiting.get(taskId)?.langs ?? [],
+      recipe
+    } satisfies ToRecognize)
+  }
   let ready!: () => void
   let failed: Error | null = null
   const readyP = new Promise<void>((r) => (ready = r))
-  const runUnits = async (
-    taskId: number,
-    jobs: Extract<FromRecognize, { type: 'units' }>['jobs']
-  ) => {
-    const langs = langsOf.get(taskId) ?? ['eng']
-    const helpers = [self, ...(pool?.threads ?? []).filter((t) => t !== self && !pool!.busy.has(t))]
-    for (const h of helpers) if (h !== self) pool!.busy.add(h)
-    const out: string[] = new Array(jobs.length)
-    let next = 0
-    await Promise.all(
-      helpers.map(async (h) => {
-        for (;;) {
-          const i = next++
-          if (i >= jobs.length) return
-          const j = jobs[i]
-          out[i] = await h.unit(
-            { width: j.width, height: j.height, data: new Uint8Array(j.data) },
-            langs,
-            j.params
-          )
-        }
-      })
-    )
-    for (const h of helpers) if (h !== self) pool!.busy.delete(h)
-    worker.postMessage({ type: 'units-done', taskId, hocr: out } satisfies ToRecognize)
-  }
   worker.on('message', (m: FromRecognize) => {
     tripwire = m.tripwire
-    if (m.type === 'ready') ready()
-    else if (m.type === 'units') {
-      void runUnits(m.taskId, m.jobs)
+    if (m.type === 'ready') {
+      ready()
       return
-    } else if (m.type === 'unit-result') {
-      unitWaiting.get(m.taskId)?.resolve(m.hocr)
-      unitWaiting.delete(m.taskId)
+    }
+    const w = waiting.get(m.taskId)
+    if (m.type === 'units') {
+      batch = { msg: m, hocr: [] }
+      nextUnit()
       return
-    } else if (m.type === 'error' && unitWaiting.has(m.taskId)) {
-      unitWaiting.get(m.taskId)?.reject(new Error(`${m.name}: ${m.message}`))
-      unitWaiting.delete(m.taskId)
+    }
+    if (m.type === 'unit-result') {
+      if (w) w.unitLines += m.stderrLines
+      batch?.hocr.push(m.hocr)
+      nextUnit()
       return
-    } else if (m.type === 'result')
-      waiting.get(m.taskId)?.resolve({
+    }
+    if (m.type === 'result')
+      w?.resolve({
         outcome: m.result,
         heap: m.heap,
-        stderrLines: m.stderrLines,
+        stderrLines: m.stderrLines + (w?.unitLines ?? 0),
         tripwire: m.tripwire
       })
-    else if (m.type === 'error') waiting.get(m.taskId)?.reject(new Error(`${m.name}: ${m.message}`))
-    if (m.type !== 'ready') {
-      waiting.delete(m.taskId)
-      langsOf.delete(m.taskId)
-      pool?.busy.delete(self)
+    else {
+      w?.reject(new Error(`${m.name}: ${m.message}`))
+      // A refused unit (never expected on the page's own thread): end the page's wait too.
+      if (m.type === 'unit-error')
+        worker.postMessage({
+          type: 'units-done',
+          taskId: m.taskId,
+          batch: m.batch,
+          hocr: []
+        } satisfies ToRecognize)
     }
+    batch = null
+    waiting.delete(m.taskId)
   })
   worker.on('error', (e) => {
     failed = e
@@ -173,28 +175,8 @@ export async function startEngineThread(
   })
   worker.postMessage({ type: 'init', engine: loaded.assets } satisfies ToRecognize)
   await readyP
-  self = {
+  return {
     engine: loaded,
-    unit(img, langs, params) {
-      const taskId = ++seq
-      const copy = new Uint8Array(img.width * img.height)
-      copy.set(img.data.subarray(0, copy.length))
-      return new Promise<string>((resolve, reject) => {
-        unitWaiting.set(taskId, { resolve, reject })
-        worker.postMessage(
-          {
-            type: 'unit',
-            taskId,
-            width: img.width,
-            height: img.height,
-            data: copy.buffer,
-            langs,
-            params
-          } satisfies ToRecognize,
-          [copy.buffer]
-        )
-      })
-    },
     get stdioBytes() {
       return stdioBytes
     },
@@ -206,10 +188,8 @@ export async function startEngineThread(
       const taskId = ++seq
       const copy = new Uint8Array(img.width * img.height)
       copy.set(img.data.subarray(0, copy.length))
-      pool?.busy.add(self)
-      langsOf.set(taskId, langs)
       return new Promise<RecognizeReply>((resolve, reject) => {
-        waiting.set(taskId, { resolve, reject })
+        waiting.set(taskId, { resolve, reject, langs, unitLines: 0 })
         const msg: ToRecognize = {
           type: 'recognize',
           taskId,
@@ -219,7 +199,6 @@ export async function startEngineThread(
           data: copy.buffer,
           langs,
           returnHocr,
-          ...(pool ? { delegateUnits: true } : {}),
           ...extra
         }
         worker.postMessage(msg, [copy.buffer])
@@ -229,6 +208,4 @@ export async function startEngineThread(
       await worker.terminate()
     }
   }
-  pool?.threads.push(self)
-  return self
 }

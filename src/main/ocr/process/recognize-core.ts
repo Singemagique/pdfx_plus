@@ -21,12 +21,34 @@
 //     height) says the page needs more pixels, and only the raster thread can render them. The
 //     coordinator re-renders at `adaptive.dpi` and calls again with `reuse`, which skips the
 //     geometry tests and runs the chosen recipe once (page-plan.ts decides which result wins).
+//
+// Units (1.1.5, unit-plan.ts): a PSM 3 pass (pass 1, its turned re-read, Retry A, the adaptive
+// pass) on a page with at least UNIT_TUNING.minInk ink components, in UNIT_LANGS, is laid out
+// first. When the layout splits, the pipeline YIELDS the units (crops of the OCR copy, read with
+// PSM 6) to its driver and resumes with their hOCR: `recognizePage` reads them in order on its own
+// engine, `recognizePageAsync` hands them to a caller (the recognize thread, which has the
+// coordinator place them on idle threads). Otherwise the pass is one Recognize that reuses the
+// layout. Retry B (PSM 11) and the PSM 6 band reads are never split. The split depends only on
+// the page, so the result does not depend on the driver.
 
 import { calibrate, TESS_CORE7, thresholdsFor } from '../../../shared/ocr/calibration'
-import type { CalibrationTable, GrayImage, RawOcr } from '../../../shared/ocr/engine/types'
-import { TessError, fullPageParams, type TessParams } from '../../../shared/ocr/engine/tess-core'
+import type { CalibrationTable, GrayImage, PxBox, RawOcr } from '../../../shared/ocr/engine/types'
+import {
+  TessError,
+  fullPageParams,
+  type LayoutBlock,
+  type TessParams
+} from '../../../shared/ocr/engine/tess-core'
 import { hocrToRaw, parseHocr } from '../../../shared/ocr/hocr'
-import { UNIT_TUNING, cropGray, offsetRaw, planUnits, type LayoutBlock } from './unit-plan'
+import {
+  UNIT_TUNING,
+  cropGray,
+  offsetRaw,
+  planUnits,
+  unitLangs,
+  unitParams,
+  type UnitRecipe
+} from './unit-plan'
 import { noXHeightScript } from '../../../shared/ocr/map'
 import { normalizeRegion, photoRegion } from '../../../shared/ocr/preprocess/background'
 import { BORDER_PAD, removeBorder } from '../../../shared/ocr/preprocess/border'
@@ -82,9 +104,17 @@ export function describeRecognizeError(e: unknown): { name: string; message: str
 
 export interface RecognizeEngine {
   recognize(img: GrayImage, params: TessParams): { hocr: string }
-  /** PROTOTYPE: AnalyseLayout, and Recognize reusing it. */
-  layout?(img: GrayImage, params: TessParams): LayoutBlock[]
+  /** AnalyseLayout (tess-core `layout`); without it no pass is ever split. */
+  layout?(img: GrayImage, params: TessParams): LayoutBlock[] | null
+  /** Recognize reusing the layout of the call just before (tess-core `recognizeLaidOut`). */
   recognizeLaidOut?(): { hocr: string }
+}
+
+/** One split pass, handed to the driver: read each box of `source` with `recipe`, in order. */
+export interface UnitStep {
+  source: Gray
+  boxes: PxBox[]
+  recipe: UnitRecipe
 }
 
 /** A full-page recognition recipe: the parameters beyond DPI. */
@@ -107,6 +137,8 @@ export interface PassSummary {
   words: number
   /** Σ(conf × chars) over words with a confidence (§3.4.5's keep-the-better rule). */
   score: number
+  /** The pass was split into this many units (absent: one Recognize). */
+  units?: number
 }
 
 /** The OCR copy's geometry: quarter turns clockwise, then a deskew by −`skewDeg`. */
@@ -131,7 +163,13 @@ export interface ReuseHint {
 }
 
 export interface RecognitionRecord {
+  /** `pass1`, ..., a unit `pass1#u3`. */
   id: string
+  /**
+   * Absent: a Recognize of this input. 'layout': an AnalyseLayout of it, whose "hOCR" is the
+   * blocks as JSON. 'laid-out': a Recognize reusing the layout recorded just before it.
+   */
+  kind?: 'layout' | 'laid-out'
   params: TessParams
   width: number
   height: number
@@ -382,7 +420,9 @@ export interface RecognizePageOptions {
   calibration?: CalibrationTable
   /** Ask for the adaptive pass at all (default true; never on a `reuse` call). */
   adaptive?: boolean
-  /** PROTOTYPE, tests only: never lay out or split a pass (the 1.1.4 path, for an A/B). */
+  /** The request's languages: only pages in UNIT_LANGS are split (absent: never). */
+  langs?: readonly string[]
+  /** Tests only: never lay out or split a pass (the 1.1.4 path, for the A/B gates). */
   noUnits?: boolean
   /**
    * The page's edit rotation (§3.4.5 priors): pass 1 reads the copy turned this way first when it
@@ -392,14 +432,15 @@ export interface RecognizePageOptions {
   prior?: Orientation
 }
 
-/** PROTOTYPE: one unit of a split pass, recognised wherever the driver likes. */
-export interface UnitJob {
-  image: Gray
-  params: TessParams
-}
-type Steps<T> = Generator<{ units: UnitJob[] }, T, string[]>
+type Steps<T> = Generator<UnitStep, T, string[]>
 
-/** Recognise one page raster (see the header); units run in order on `engine`. */
+/** Read a step's units in order on `engine` (the synchronous driver). */
+function unitsInOrder(engine: RecognizeEngine, step: UnitStep): string[] {
+  const params = unitParams(step.recipe)
+  return step.boxes.map((b) => engine.recognize(cropGray(step.source, b), params).hocr)
+}
+
+/** Recognise one page raster (see the header); a split pass's units run in order on `engine`. */
 export function recognizePage(
   engine: RecognizeEngine,
   img: GrayImage,
@@ -409,26 +450,28 @@ export function recognizePage(
   const g = pageSteps(engine, img, dpi, opts)
   for (let r = g.next(); ; ) {
     if (r.done) return r.value
-    r = g.next(r.value.units.map((u) => engine.recognize(u.image, u.params).hocr))
+    r = g.next(unitsInOrder(engine, r.value))
   }
 }
 
-/** PROTOTYPE: the same, with the units handed to `units` (e.g. other threads). */
+/**
+ * The same, with each split pass's units handed to `units` (the recognize thread: other threads),
+ * which resolves with their hOCR in order. Nothing else may run on `engine` meanwhile except
+ * these units themselves.
+ */
 export async function recognizePageAsync(
   engine: RecognizeEngine,
   img: GrayImage,
   dpi: number,
-  opts: RecognizePageOptions & { units?: (jobs: UnitJob[]) => Promise<string[]> } = {}
+  opts: RecognizePageOptions & { units?: (step: UnitStep) => Promise<string[]> } = {}
 ): Promise<RecognizeOutcome> {
   const g = pageSteps(engine, img, dpi, opts)
   for (let r = g.next(); ; ) {
     if (r.done) return r.value
-    const jobs = r.value.units
-    r = g.next(
-      opts.units
-        ? await opts.units(jobs)
-        : jobs.map((u) => engine.recognize(u.image, u.params).hocr)
-    )
+    const step = r.value
+    const hocr = opts.units ? await opts.units(step) : unitsInOrder(engine, step)
+    if (hocr.length !== step.boxes.length) throw new Error('unit results do not match the units')
+    r = g.next(hocr)
   }
 }
 
@@ -445,10 +488,23 @@ function* pageSteps(
   const passes: PassSummary[] = []
 
   let pageInk = 0
-  const recordAs = (id: string, image: Gray, params: TessParams, hocr: string): void => {
+  const recordAs = (
+    id: string,
+    image: Gray,
+    params: TessParams,
+    hocr: string,
+    kind?: RecognitionRecord['kind']
+  ): void => {
     if (opts.returnHocr) {
       hocrs.push(hocr)
-      records.push({ id, params, width: image.width, height: image.height, fnv: fnv1a(image.data) })
+      records.push({
+        id,
+        ...(kind ? { kind } : {}),
+        params,
+        width: image.width,
+        height: image.height,
+        fnv: fnv1a(image.data)
+      })
     }
   }
   const recogOne = (id: string, image: Gray, params: TessParams): RawOcr => {
@@ -456,39 +512,55 @@ function* pageSteps(
     recordAs(id, image, params, hocr)
     return hocrToRaw(parseHocr(hocr))
   }
-  // PROTOTYPE: a PSM 3 pass on a page with enough ink is laid out first; when the layout splits
-  // into units they are recognised apart (by the driver: in order here, on idle threads in the
-  // harness) and merged in the layout's reading order. Otherwise Recognize reuses that layout,
-  // which gives the same hOCR as a plain Recognize [measured].
-  function* recogPass(id: string, image: Gray, params: TessParams): Steps<RawOcr> {
-    if (
-      params.tessedit_pageseg_mode !== 3 ||
-      !engine.layout ||
-      !engine.recognizeLaidOut ||
-      pageInk < UNIT_TUNING.minInk ||
-      opts.noUnits === true
-    )
-      return recogOne(id, image, params)
-    const plan = planUnits(engine.layout(image, params), image)
+  const splittable = (params: TessParams): boolean =>
+    params.tessedit_pageseg_mode === 3 &&
+    !!engine.layout &&
+    !!engine.recognizeLaidOut &&
+    pageInk >= UNIT_TUNING.minInk &&
+    opts.noUnits !== true &&
+    unitLangs(opts.langs)
+  // A dense PSM 3 pass: lay it out; split along that layout (the driver reads the units), or one
+  // Recognize reusing it (the same hOCR as a plain Recognize [measured, lane speed E3]).
+  function* recogPass(
+    id: string,
+    image: Gray,
+    params: TessParams
+  ): Steps<{ raw: RawOcr; units?: number }> {
+    if (!splittable(params)) return { raw: recogOne(id, image, params) }
+    const blocks = engine.layout!(image, params)
+    recordAs(id, image, params, JSON.stringify(blocks), 'layout')
+    if (blocks === null) return { raw: recogOne(id, image, params) }
+    const plan = planUnits(blocks, image)
     if (!plan) {
-      const { hocr } = engine.recognizeLaidOut()
-      recordAs(id, image, params, hocr)
-      return hocrToRaw(parseHocr(hocr))
+      // No await between the layout and this call: nothing else can have used the engine.
+      const { hocr } = engine.recognizeLaidOut!()
+      recordAs(id, image, params, hocr, 'laid-out')
+      return { raw: hocrToRaw(parseHocr(hocr)) }
     }
+    const recipe: UnitRecipe = {
+      thresholding: params.thresholding_method === 2 ? 2 : 0,
+      dpi: params.user_defined_dpi
+    }
+    const boxes = plan.map((u) => u.box)
+    const got = yield { source: image, boxes, recipe }
     const lines: RawOcr['lines'] = []
-    const jobs: UnitJob[] = plan.map((u) => ({
-      image: cropGray(image, u.box),
-      params: { ...params, tessedit_pageseg_mode: 6 }
-    }))
-    const got = yield { units: jobs }
-    plan.forEach((u, i) => {
-      recordAs(`${id}#u${i}`, jobs[i].image, jobs[i].params, got[i])
-      lines.push(...offsetRaw(hocrToRaw(parseHocr(got[i])), u.box.x0, u.box.y0))
+    boxes.forEach((b, i) => {
+      if (opts.returnHocr) recordAs(`${id}#u${i}`, cropGray(image, b), unitParams(recipe), got[i])
+      lines.push(...offsetRaw(hocrToRaw(parseHocr(got[i])), b.x0, b.y0))
     })
+    // hocrToRaw's page mean: the mean word confidence over the words that have one.
     let cs = 0
     let cn = 0
-    for (const l of lines) for (const w of l.words) if (w.conf !== null) ((cs += w.conf), cn++)
-    return { lines, meanConf: cn > 0 ? cs / cn : null, confSource: cn > 0 ? 'word' : 'none' }
+    for (const l of lines)
+      for (const w of l.words)
+        if (w.conf !== null) {
+          cs += w.conf
+          cn++
+        }
+    return {
+      raw: { lines, meanConf: cn > 0 ? cs / cn : null, confSource: cn > 0 ? 'word' : 'none' },
+      units: boxes.length
+    }
   }
   function* run(
     id: string,
@@ -496,9 +568,15 @@ function* pageSteps(
     params: TessParams
   ): Steps<{ raw: RawOcr; score: number }> {
     const t0 = now()
-    const raw = yield* recogPass(id, image, params)
+    const { raw, units } = yield* recogPass(id, image, params)
     const score = passScore(raw)
-    passes.push({ id, ms: Math.round(now() - t0), words: wordCount(raw), score })
+    passes.push({
+      id,
+      ms: Math.round(now() - t0),
+      words: wordCount(raw),
+      score,
+      ...(units ? { units } : {})
+    })
     return { raw, score }
   }
 

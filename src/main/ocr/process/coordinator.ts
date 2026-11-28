@@ -53,6 +53,17 @@
 //         itself stays on, unlike a bundled file failing. A page waits to be recognised while a
 //         language it needs is still being checked, and new data reaches running threads with an
 //         `add-data` message.
+// 1.1.5   Units (unit-plan.ts): a recognize thread whose page splits a pass posts the units
+//         (`units`) and its page waits. Each batch's units are placed one at a time: on the page's
+//         own thread (only ever its OWN page's units) and on idle threads (helpers: no page, no
+//         unit), by page rank (focus first), ties to the batch with the fewest units running, at
+//         most n − 1 helpers (n − 2 for a page over 12 MP, so the big page and its helpers stay
+//         within n × PER_WORKER), never more than n threads busy, before any new page starts.
+//         A helper that dies, OOMs (n halves), errs or hits its unit watchdog is retired and its
+//         unit goes back to the queue; a unit that fails twice fails the page `recognize-crash`.
+//         A unit that fails on the page's own thread fails the page as today. When a page ends
+//         (cancel, result, failure) its batch is dropped; helpers finish the unit they are reading
+//         and the answer is discarded. A unit counts as a page for the 50-page recycle.
 
 import {
   ELECTRON_NET_MEMBERS,
@@ -103,6 +114,7 @@ import type {
 } from './thread-messages'
 import type { TriagePage } from '../../../shared/ocr/triage'
 import { ENGINE_DATA } from './engine-manifest'
+import { validRecipe, validSpans, type UnitRecipe, type UnitSpan } from './unit-plan'
 
 // ---------------------------------------------------------------------------------------------
 // Injected surfaces (structural, so Node's Worker and Electron's MessagePortMain both fit).
@@ -161,6 +173,8 @@ export interface CoordinatorDeps {
   /** `process.platform` (PER_WORKER depends on it); tests pass another. */
   platform?: string
   budgets?: Partial<Budgets>
+  /** Tests only (the bench's A/B): never split a pass, the 1.1.4 path. */
+  noUnits?: boolean
 }
 
 export interface LoadedEngine {
@@ -295,12 +309,46 @@ interface RasterSlot extends Slot<ToRaster> {
 }
 
 interface RecognizeSlot extends Slot<ToRecognize> {
+  /** The page this thread holds (also while the page waits for its units). */
   task: Task | null
+  /** The page watchdog, or a helper's unit watchdog. */
   watchdog: ReturnType<typeof setTimeout> | null
+  /** Pages and units read (the recycle count). */
   pages: number
   /** The task running is over the big-page threshold. */
   big: boolean
+  /** A helper: the unit of another page's batch it is reading (never together with `task`). */
+  unit: { batch: UnitBatch; index: number } | null
+  /** The page's own unit this thread is reading while its page waits, or null. */
+  ownUnit: number | null
+  /** The languages of the last page or unit it read ('' none): helpers are matched by it. */
+  langsKey: string
 }
+
+/** One split pass of a page, its units being placed on threads (see the header). */
+interface UnitBatch {
+  task: Task
+  owner: RecognizeSlot
+  batch: number
+  data: SharedArrayBuffer
+  units: UnitSpan[]
+  recipe: UnitRecipe
+  /** Unit indices not placed yet (a failed unit goes back to the front). */
+  queue: number[]
+  /** Units being read: index → thread. */
+  running: Map<number, RecognizeSlot>
+  hocr: (string | null)[]
+  failures: number[]
+  /** The page is over the big-page threshold (fewer helpers). */
+  big: boolean
+}
+
+/**
+ * The most bytes a page's units may hold: the OCR copy (the raster turned, deskewed by ≤ 7° so
+ * ≤ 1.25× its area, and padded) plus the unit pads where neighbouring crops overlap.
+ */
+export const unitBytesCap = (raster: { width: number; height: number }): number =>
+  Math.ceil(raster.width * raster.height * 1.3) + 64 * (raster.width + raster.height) + 4096
 
 /** Pages per triage message (PDFium triage takes milliseconds per page). */
 export const TRIAGE_CHUNK = 32
@@ -366,6 +414,12 @@ export function isThreadOom(err: unknown): boolean {
   )
 }
 
+/** A live thread with neither a page nor a unit. */
+const idleSlot = (s: RecognizeSlot): boolean => !s.dead && !s.task && !s.unit
+
+const rankLess = (a: [number, number, number], b: [number, number, number]): number =>
+  a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
+
 export class Coordinator {
   private readonly b: Budgets
   private limits: OcrHostLimits = DEFAULT_LIMITS
@@ -389,6 +443,8 @@ export class Coordinator {
 
   private raster: RasterSlot | null = null
   private readonly recognizers: RecognizeSlot[] = []
+  /** Split passes waiting for their units, by page. */
+  private readonly batches = new Map<Task, UnitBatch>()
   /** Session halving from OOM-shaped recognize failures. */
   private localDivisor = 1
   /**
@@ -443,6 +499,10 @@ export class Coordinator {
     rasterLive: boolean
     recognizeThreads: number
     concurrency: number
+    /** Units being read, by helpers and by their own page's thread. */
+    unitsRunning: number
+    /** Threads reading another page's unit. */
+    helpers: number
   } {
     let queued = 0
     let rendered = 0
@@ -460,7 +520,9 @@ export class Coordinator {
       recognizing,
       rasterLive: !!this.raster,
       recognizeThreads: this.recognizers.length,
-      concurrency: this.concurrency()
+      concurrency: this.concurrency(),
+      unitsRunning: [...this.batches.values()].reduce((a, b) => a + b.running.size, 0),
+      helpers: this.recognizers.filter((s) => s.unit).length
     }
   }
 
@@ -1041,6 +1103,8 @@ export class Coordinator {
     if (!job) return
     for (const t of job.tasks) {
       this.tasks.delete(t)
+      // Helpers reading its units finish them; the answers are discarded (cheaper than a respawn).
+      this.batches.delete(t)
       // No abort inside the WASM: a busy recognize thread is terminated (PR0: terminate() interrupts
       // a synchronous Recognize in ms). A render in flight finishes in milliseconds and its result
       // is dropped because its task is gone.
@@ -1063,6 +1127,7 @@ export class Coordinator {
 
   private finalize(t: Task, page: PageResult): void {
     if (!this.tasks.has(t)) return
+    this.batches.delete(t)
     this.tasks.delete(t)
     const job = t.job
     job.tasks.delete(t)
@@ -1103,6 +1168,7 @@ export class Coordinator {
   }
 
   private requeue(t: Task): void {
+    this.batches.delete(t)
     t.state = 'queued'
     t.bitmap = null
   }
@@ -1184,26 +1250,32 @@ export class Coordinator {
       if (r.ready && !r.task && !r.triage) this.startTriage(r, triage)
     }
 
+    // Units of split passes first: they finish pages already started.
+    this.placeUnits(n)
+
     // Recognize: up to n threads; a big page runs alone. A page whose language is still being
     // checked waits (PR9).
     const langsReady = (x: Task): boolean => !x.job.langs.some((l) => this.pendingLangs.has(l))
     for (;;) {
       const t = this.pick('rendered', langsReady)
       if (!t || !t.raster) break
-      const busy = this.recognizers.filter((s) => s.task)
+      // A helper reading a unit is busy too: a big page waits for it like for a page.
+      const busy = this.recognizers.filter((s) => s.task || s.unit)
       if (busy.some((s) => s.big)) break
+      if (busy.length >= n) break
       const big = t.raster.width * t.raster.height > this.b.bigPagePixels
       if (big && busy.length > 0) break // drain, then run it solo
-      let slot = this.recognizers.find((s) => !s.task && !s.dead) ?? null
+      let slot = this.recognizers.find((s) => idleSlot(s)) ?? null
       if (!slot && this.recognizers.length < n) slot = this.spawnRecognizer()
       if (!slot) break
       this.startRecognize(slot, t, big)
       if (big) break
     }
 
-    // Shed idle threads beyond n (after an OOM halving or a battery/thermal change).
+    // Shed idle threads beyond n (after an OOM halving or a battery/thermal change). A thread
+    // reading a unit is not idle: it goes once its unit is answered.
     while (this.recognizers.length > n) {
-      const idle = this.recognizers.find((s) => !s.task)
+      const idle = this.recognizers.find((s) => idleSlot(s))
       if (!idle) break
       this.retireRecognizer(idle)
     }
@@ -1587,7 +1659,10 @@ export class Coordinator {
       task: null,
       watchdog: null,
       pages: 0,
-      big: false
+      big: false,
+      unit: null,
+      ownUnit: null,
+      langsKey: ''
     }
     this.recognizers.push(slot)
     worker.on('message', (m) => this.guard(() => this.onRecognize(slot, m as FromRecognize)))
@@ -1613,6 +1688,7 @@ export class Coordinator {
     t.job.progressDirty = true
     slot.task = t
     slot.big = big
+    slot.langsKey = t.job.langs.join('+')
     slot.watchdog = setTimeout(
       () => this.guard(() => this.onRecognizeHang(slot)),
       recognizeWatchdogMs(raster.width * raster.height)
@@ -1624,7 +1700,8 @@ export class Coordinator {
       height: raster.height,
       dpi: raster.dpi,
       data,
-      langs: t.job.langs
+      langs: t.job.langs,
+      ...(this.deps.noUnits ? { noUnits: true } : {})
     }
     if (t.phase === 'adaptive' && t.first)
       msg.reuse = { plan: t.first.outcome.plan, recipe: t.first.outcome.recipe }
@@ -1644,11 +1721,24 @@ export class Coordinator {
       for (const o of slot.outbox.splice(0)) slot.worker.postMessage(o.msg, o.transfer)
       return
     }
+    // Units never end the thread's page: only `result` and `error` do.
+    if (m.type === 'units') {
+      this.onUnits(slot, m)
+      this.pump()
+      return
+    }
+    if (m.type === 'unit-result' || m.type === 'unit-error') {
+      this.onUnitAnswer(slot, m)
+      this.pump()
+      return
+    }
     const t = slot.task
     if (!t || t.id !== m.taskId) return
     if (slot.watchdog) clearTimeout(slot.watchdog)
     slot.watchdog = null
     slot.task = null
+    slot.ownUnit = null
+    this.batches.delete(t)
     if (m.type === 'result') {
       slot.pages++
       const raster = t.raster!
@@ -1666,11 +1756,218 @@ export class Coordinator {
       // The WASM heap never shrinks: recycle after 50 pages, or after any page over 12 MP.
       if (slot.pages >= this.b.recyclePages || slot.big) this.retireRecognizer(slot)
       slot.big = false
-    } else if (m.type === 'error') {
+    } else {
       this.retireRecognizer(slot)
       this.recognizeFailure(t, isOomShaped(m.name, m.message))
     }
     this.pump()
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Units (see the header).
+
+  /** A page split a pass: check the batch and queue its units. */
+  private onUnits(slot: RecognizeSlot, m: Extract<FromRecognize, { type: 'units' }>): void {
+    const t = slot.task
+    if (!t || t.id !== m.taskId) return // a page that already ended here (cancelled, timed out)
+    const ok =
+      t.raster !== null &&
+      !this.batches.has(t) &&
+      slot.ownUnit === null &&
+      Number.isInteger(m.batch) &&
+      m.data instanceof SharedArrayBuffer &&
+      validSpans(m.units, m.data.byteLength, unitBytesCap(t.raster)) &&
+      validRecipe(m.recipe)
+    if (!ok) {
+      // A thread that breaks the protocol is not trusted with the page: today's page failure.
+      this.endPageOnError(slot, t, false)
+      return
+    }
+    const n = m.units.length
+    this.batches.set(t, {
+      task: t,
+      owner: slot,
+      batch: m.batch,
+      data: m.data,
+      units: m.units.map((u) => ({ offset: u.offset, width: u.width, height: u.height })),
+      recipe: { thresholding: m.recipe.thresholding, dpi: m.recipe.dpi },
+      queue: Array.from({ length: n }, (_, i) => i),
+      running: new Map(),
+      hocr: new Array<string | null>(n).fill(null),
+      failures: new Array<number>(n).fill(0),
+      big: slot.big
+    })
+  }
+
+  /** The owner's page fails the way a page `error` from its thread does. */
+  private endPageOnError(slot: RecognizeSlot, t: Task, oom: boolean): void {
+    if (slot.watchdog) clearTimeout(slot.watchdog)
+    slot.watchdog = null
+    slot.task = null
+    slot.ownUnit = null
+    this.batches.delete(t)
+    this.retireRecognizer(slot)
+    this.recognizeFailure(t, oom)
+  }
+
+  private onUnitAnswer(
+    slot: RecognizeSlot,
+    m: Extract<FromRecognize, { type: 'unit-result' | 'unit-error' }>
+  ): void {
+    if (slot.unit) {
+      // A helper.
+      const { batch: b, index } = slot.unit
+      if (b.task.id !== m.taskId || b.batch !== m.batch || index !== m.index) return
+      if (slot.watchdog) clearTimeout(slot.watchdog)
+      slot.watchdog = null
+      slot.pages++
+      if (m.type === 'unit-result') {
+        slot.unit = null
+        if (this.liveBatch(b)) {
+          b.running.delete(index)
+          b.hocr[index] = m.hocr
+          this.unitsDone(b)
+        }
+        if (slot.pages >= this.b.recyclePages) this.retireRecognizer(slot)
+      } else {
+        // Its engine may be broken: retire it; the unit goes back to the queue (charged).
+        const oom = isOomShaped(m.name, m.message)
+        if (oom) this.localDivisor *= 2
+        this.releaseUnit(slot, true)
+        this.retireRecognizer(slot)
+      }
+      return
+    }
+    // The page's own thread, reading one of its own units.
+    const t = slot.task
+    const b = t ? this.batches.get(t) : undefined
+    if (!t || !b || slot.ownUnit === null || t.id !== m.taskId || b.batch !== m.batch) return
+    if (slot.ownUnit !== m.index) return
+    slot.ownUnit = null
+    slot.pages++
+    b.running.delete(m.index)
+    if (m.type === 'unit-result') {
+      b.hocr[m.index] = m.hocr
+      this.unitsDone(b)
+    } else this.endPageOnError(slot, t, isOomShaped(m.name, m.message))
+  }
+
+  private liveBatch(b: UnitBatch): boolean {
+    return this.batches.get(b.task) === b
+  }
+
+  /** Every unit read: the page resumes. */
+  private unitsDone(b: UnitBatch): void {
+    if (b.hocr.some((h) => h === null)) return
+    this.batches.delete(b.task)
+    const msg: ToRecognize = {
+      type: 'units-done',
+      taskId: b.task.id,
+      batch: b.batch,
+      hocr: b.hocr as string[]
+    }
+    b.owner.worker.postMessage(msg)
+  }
+
+  /** A helper's unit goes back to its batch (charged: it failed there). */
+  private releaseUnit(slot: RecognizeSlot, charge: boolean): void {
+    const u = slot.unit
+    if (!u) return
+    slot.unit = null
+    const b = u.batch
+    if (!this.liveBatch(b)) return
+    b.running.delete(u.index)
+    if (!charge) {
+      b.queue.unshift(u.index)
+      return
+    }
+    if (++b.failures[u.index] < 2) {
+      b.queue.unshift(u.index)
+      return
+    }
+    // Twice: the page fails (its thread, waiting for the units, goes with it).
+    const t = b.task
+    const owner = b.owner
+    this.batches.delete(t)
+    if (owner.watchdog) clearTimeout(owner.watchdog)
+    owner.watchdog = null
+    owner.task = null
+    owner.ownUnit = null
+    this.retireRecognizer(owner)
+    if (this.tasks.has(t) && !this.refuseIfTriaged(t)) this.fail(t, 'failed', 'recognize-crash')
+  }
+
+  private onUnitHang(slot: RecognizeSlot): void {
+    if (slot.dead || !slot.unit) return
+    slot.watchdog = null
+    if (!slot.ready) this.startFailures.recognize++
+    this.releaseUnit(slot, true)
+    this.retireRecognizer(slot)
+    this.pump()
+  }
+
+  /** Place queued units on threads (see the header); `n` is the thread budget now. */
+  private placeUnits(n: number): void {
+    if (this.batches.size === 0) return
+    // The page's own thread reads its own units whenever it is not reading one already.
+    for (const b of this.batches.values())
+      if (b.owner.ownUnit === null && !b.owner.dead && b.queue.length > 0)
+        this.sendUnit(b.owner, b, b.queue.shift()!)
+    for (;;) {
+      const open = [...this.batches.values()].filter(
+        (b) => b.queue.length > 0 && this.helpersOf(b) < (b.big ? n - 2 : n - 1)
+      )
+      if (open.length === 0) return
+      open.sort(
+        (a, b) => rankLess(this.rank(a.task), this.rank(b.task)) || a.running.size - b.running.size
+      )
+      const b = open[0]
+      const live = this.recognizers.filter((s) => !s.dead)
+      if (live.filter((s) => s.task || s.unit).length >= n) return
+      const key = b.task.job.langs.join('+')
+      const free = live.filter(idleSlot)
+      // An idle thread whose engine already has the batch's languages saves an engine build.
+      let slot = free.find((s) => s.langsKey === key) ?? free[0] ?? null
+      if (!slot) {
+        if (this.recognizers.length >= n || b.queue.length < 2) return
+        slot = this.spawnRecognizer()
+      }
+      this.sendUnit(slot, b, b.queue.shift()!)
+    }
+  }
+
+  private helpersOf(b: UnitBatch): number {
+    let k = 0
+    for (const s of b.running.values()) if (s !== b.owner) k++
+    return k
+  }
+
+  private sendUnit(slot: RecognizeSlot, b: UnitBatch, index: number): void {
+    const s = b.units[index]
+    b.running.set(index, slot)
+    const msg: ToRecognize = {
+      type: 'unit',
+      taskId: b.task.id,
+      batch: b.batch,
+      index,
+      data: b.data,
+      offset: s.offset,
+      width: s.width,
+      height: s.height,
+      langs: b.task.job.langs,
+      recipe: b.recipe
+    }
+    if (slot === b.owner) slot.ownUnit = index
+    else {
+      slot.unit = { batch: b, index }
+      slot.langsKey = b.task.job.langs.join('+')
+      slot.watchdog = setTimeout(
+        () => this.guard(() => this.onUnitHang(slot)),
+        recognizeWatchdogMs(s.width * s.height)
+      )
+    }
+    if (slot.ready) slot.worker.postMessage(msg)
+    else slot.outbox.push({ msg })
   }
 
   /**
@@ -1785,6 +2082,8 @@ export class Coordinator {
     slot.watchdog = null
     const t = slot.task
     slot.task = null
+    slot.ownUnit = null
+    if (t) this.batches.delete(t)
     this.retireRecognizer(slot)
     if (t && !this.refuseIfTriaged(t)) this.fail(t, 'timeout', 'watchdog')
     this.pump()
@@ -1795,6 +2094,10 @@ export class Coordinator {
     if (!slot.ready) this.startFailures.recognize++
     const t = slot.task
     slot.task = null
+    slot.ownUnit = null
+    if (t) this.batches.delete(t)
+    // A helper's unit goes back to its batch, charged.
+    this.releaseUnit(slot, true)
     this.retireRecognizer(slot)
     // A thread OOM: halve n for the session, re-queue the page once, then `failed`.
     if (t) this.recognizeFailure(t, oom)
@@ -1807,6 +2110,11 @@ export class Coordinator {
     slot.dead = true
     if (slot.watchdog) clearTimeout(slot.watchdog)
     slot.watchdog = null
+    // Retired on purpose while reading a unit (dispose, recycle): the unit goes back, uncharged.
+    this.releaseUnit(slot, false)
+    // The page it held cannot resume on another thread: its batch goes (the caller decides the
+    // page's fate).
+    for (const b of [...this.batches.values()]) if (b.owner === slot) this.batches.delete(b.task)
     const i = this.recognizers.indexOf(slot)
     if (i >= 0) this.recognizers.splice(i, 1)
     this.retiredTripwire.recognize += slot.tripwire
