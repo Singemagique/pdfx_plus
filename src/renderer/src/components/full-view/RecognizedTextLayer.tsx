@@ -10,8 +10,10 @@ import {
   setRecognizedTextShown,
   useRecognizedText,
   useRecognizedTextShown,
+  type RecognizedTextView,
   type ShownWord
 } from '../../ocr/recognized-text'
+import { useLangPacks } from '../../ocr/OcrContext'
 
 interface RecognizedTextLayerProps {
   page: PageEntry
@@ -80,6 +82,15 @@ function Word({ w }: { w: ShownWord }): React.JSX.Element {
       </text>
     </g>
   )
+}
+
+/**
+ * The header line, kept up to date with the installed languages. Its own component, so a
+ * download's progress re-renders this line and not every word on the page.
+ */
+function HeaderMain({ view }: { view: RecognizedTextView }): React.JSX.Element {
+  const { langs } = useLangPacks()
+  return <span className="ocr-text-header-main">{headerText(view, langs?.installed())}</span>
 }
 
 /**
@@ -162,7 +173,7 @@ export function RecognizedTextLayer({
   const header = (
     <div className="ocr-text-header" role="status" {...HEADER_EVENTS}>
       <div className="ocr-text-header-row">
-        <span className="ocr-text-header-main">{headerText(view)}</span>
+        <HeaderMain view={view} />
         {view.low.length > 0 && (
           <span className="ocr-text-header-step">
             {focused ? `${focus + 1} of ${view.low.length}` : 'Press ] or [ to step through them'}

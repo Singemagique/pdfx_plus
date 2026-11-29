@@ -156,6 +156,18 @@ export function RecognizeDialog({
           ),
     [docs, replace, fixedKeys]
   )
+  /** The page in view is of a protected PDF that doesn't allow it: neither mode can do anything. */
+  const focusProtected = useMemo(
+    () =>
+      docs.some((d) =>
+        d.pages.some(
+          (p) =>
+            makePageKey(p.source.id, p.pageIndex) === focusPageKey &&
+            !ocrPermitted(p.source.protection)
+        )
+      ),
+    [docs, focusPageKey]
+  )
 
   const focusDoc = focusDocId ? summary.byDoc.get(focusDocId) : undefined
   const docKeys = focusDoc ? (replace ? focusDoc.replaceable : focusDoc.unrecognized) : []
@@ -167,8 +179,9 @@ export function RecognizeDialog({
     keys: allKeys
   }
   // Only scopes with something to act on (a "(0)" choice would leave a disabled primary button),
-  // and the page scope only while its page is still in the collection. With nothing anywhere, the
-  // collection-wide row stays, with its 0, so the dialog still says why the button is off.
+  // and the page scope only while its page is still in the collection and may be recognised. With
+  // nothing anywhere, the collection-wide row stays, with its 0, so the dialog still says why the
+  // button is off.
   const offered: ScopeRow[] = fixedKeys
     ? [
         {
@@ -188,7 +201,7 @@ export function RecognizeDialog({
             ]
           : []),
         allScope,
-        ...(focusPageKey && summary.byKey.has(focusPageKey)
+        ...(focusPageKey && summary.byKey.has(focusPageKey) && !focusProtected
           ? [
               {
                 id: 'page' as const,
@@ -257,7 +270,9 @@ export function RecognizeDialog({
   /** What Esc does now (the picker first, then the dialog); read by the window guard. */
   const escape = useRef<() => void>(() => {})
   /** Where focus goes after the render that unmounts the focused control. */
-  const refocus = useRef<{ kind: 'add' } | { kind: 'chip'; index: number } | null>(null)
+  const refocus = useRef<
+    { kind: 'add' } | { kind: 'search' } | { kind: 'chip'; index: number } | null
+  >(null)
 
   // The window guard (declared before the focus effect below, so its cleanup runs first and never
   // pulls the restored focus back): a key or focus outside the box belongs to the dialog.
@@ -322,7 +337,9 @@ export function RecognizeDialog({
     const target =
       want.kind === 'chip'
         ? (xs[want.index] ?? xs[want.index - 1] ?? addBtn)
-        : (addBtn ?? xs[xs.length - 1])
+        : want.kind === 'search'
+          ? searchRef.current
+          : (addBtn ?? xs[xs.length - 1])
     ;(target ?? tabStops(b)[0])?.focus()
   })
 
@@ -462,13 +479,14 @@ export function RecognizeDialog({
     const r = await packs.installUntrusted(untrusted.token)
     setTesting(false)
     setUntrusted(null)
-    if (r.ok) {
-      if (langs.length < MAX_LANGS && !langs.includes(r.code)) add(r.code)
-      else setInstallNote(`${langName(r.code)} is installed.`)
+    if (r.ok && langs.length < MAX_LANGS && !langs.includes(r.code)) {
+      add(r.code)
       return
     }
-    setInstallNote(installErrorCopy(r))
-    queueMicrotask(() => searchRef.current?.focus())
+    setInstallNote(r.ok ? `${langName(r.code)} is installed.` : installErrorCopy(r))
+    // The question took the focused button with it, and the picker's list is back. Through
+    // `refocus`, not a microtask: after the await, that would run before the search box is there.
+    refocus.current = { kind: 'search' }
   }
   /** Remove one of the user's own files: from this dialog's choice and the saved one too. */
   const removeUserFile = async (code: string): Promise<void> => {
