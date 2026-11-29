@@ -30,14 +30,14 @@ export const ENGINE_CORE = {
   js: {
     file: 'tesseract-core-simd-lstm.js',
     source: 'vendor/tesseract-core/5.5.5/tesseract-core-simd-lstm.js',
-    bytes: 35_606,
-    sha256: 'afb73b41ad0c20677004dbc576543dbd1c02ded553266163a7d7bce794ef82fd'
+    bytes: 35_930,
+    sha256: 'b9695d7d55ac38c17492f430b499a0f2eba5d6e9a22ff630651559284a0997da'
   },
   wasm: {
     file: 'tesseract-core-simd-lstm.wasm',
     source: 'vendor/tesseract-core/5.5.5/tesseract-core-simd-lstm.wasm',
-    bytes: 1_686_208,
-    sha256: '018024fe00456ae346f15479252103813beae659e326922f7f4bee2387a7aa48'
+    bytes: 1_687_266,
+    sha256: 'c45b446e5cea84c27a5dbc6bf046134562d3bb9aba4ed6ec1c769980b1482749'
   }
 } as const satisfies Record<'js' | 'wasm', ManifestFile>
 

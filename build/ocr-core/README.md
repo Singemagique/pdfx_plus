@@ -65,8 +65,13 @@ hold:
   module through `instantiateWasm`, so the glue never fetches or reads the `.wasm` itself.
 - **Bindings** (`glue/pdfx.idl`, `glue/wrapper.cpp`, through Emscripten's `webidl_binder`): exactly
   what `src/shared/ocr/engine/tess-core.ts` calls: `TessBaseAPI`, `SetVariable`, `Init`,
-  `SetImageFile` (PGM only; returns false for anything else), `Recognize`, `GetHOCRText`, `End`,
-  and `FS`.
+  `SetImageFile` (PGM only; returns false for anything else), `Recognize`, `GetHOCRText`,
+  `AnalyseLayout`, `LayoutValue`, `End`, and `FS`. `AnalyseLayout` copies Tesseract's page layout
+  (block and text-line boxes, in reading order) into plain ints the wrapper owns, and
+  `LayoutValue` reads one, checking its bounds. Tesseract's `PageIterator` is freed in C++ and
+  never bound: in JavaScript it would have to be freed by hand before the results it points into
+  go, a null one would be an object that traps when used, and its out-parameters would need raw
+  memory access.
 
 ## Patches (`patches/`, applied to Tesseract in order)
 
@@ -89,8 +94,10 @@ Both are PDFx modifications of Apache-2.0 Tesseract, listed as such in `THIRD_PA
    real ones. Rebase the patches if they no longer apply.
 2. `bash build/ocr-core/build.sh --out /tmp/core`, copy the two files into
    `vendor/tesseract-core/<tag>/`, and write their hashes into `EXPECTED.sha256`.
-3. Update `ENGINE_ID` (`tess-core.ts`), `ENGINE_CORE` (`engine-manifest.ts`), the electron-builder
-   `extraResources` paths, and the licence files under `build/licenses/` if what is linked changed.
+3. Update `ENGINE_ID` (`tess-core.ts`) and the `engineId` in `src/shared/ocr/calibration/tess-simd.json`
+   with it (a table for another engine is refused at load, so not even step 4 could run),
+   `ENGINE_CORE` (`engine-manifest.ts`), the electron-builder `extraResources` paths, and the licence
+   files under `build/licenses/` if what is linked changed.
 4. Re-record and recalibrate: `yarn ocr:record --baseline`,
    `yarn ocr:calibrate --seeds 1,2,3,4,5 --threads 4`, then the `--check` run, and explain any gate
    change in the commit message.

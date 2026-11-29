@@ -36,7 +36,7 @@ import type { GrayImage } from './types'
  * (engine-manifest.node.test.ts checks), so a rebuild with other patches or flags under the same
  * Tesseract tag is a different engine in saved files and caches.
  */
-export const ENGINE_ID = 'tess-lstm/5.5.5-pdfx.1/simd'
+export const ENGINE_ID = 'tess-lstm/5.5.5-pdfx.2/simd'
 
 /**
  * The recognition pipeline's version: bump it whenever preprocessing, the pass plan, the hOCR

@@ -1,7 +1,10 @@
-// Tier 1: `Tess.layout` against the REAL glue, where the 1.1.5 units path differs from any fake:
-// pages Tesseract finds nothing on. `AnalyseLayout` then returns a wrapper around a null pointer (an
-// object that is neither falsy nor `Module.NULL`, because wrappers are cached per class), and
-// touching it traps and loses the engine. Such a page must read exactly as it did before units.
+// Tier 1: `Tess.layout` against the REAL core, where the 1.1.5 units path differs from any fake:
+// - pages Tesseract finds nothing on (AnalyseLayout returns a null iterator, which the core's
+//   wrapper turns into −1) must read exactly as they did before units;
+// - a Recognize that reuses a layout, and a Recognize after a layout nobody reused, give the hOCR of
+//   a fresh engine;
+// - the C++ wrapper (build/ocr-core/glue/wrapper.cpp) checks the bounds of every value it hands out
+//   and frees Tesseract's iterator.
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -11,6 +14,7 @@ import {
   createTess,
   fullPageParams,
   type Tess,
+  type TessApi,
   type TessFactory
 } from '../../../shared/ocr/engine/tess-core'
 import type { Gray } from '../../../shared/ocr/preprocess/image'
@@ -18,7 +22,8 @@ import { REPO_ROOT, nodeModulesEnginePaths } from '../test-utils/engine-harness'
 import { ENGINE_DATA } from './engine-manifest'
 import { compileCore, gunzipTraineddata, loadGlue } from './engine-node'
 import { recognizePage, type RecognizeOutcome } from './recognize-core'
-import { UNIT_TUNING } from './unit-plan'
+import { TEXT_TYPES, UNIT_TUNING } from './unit-plan'
+import { trialStrip } from './validate-lang'
 
 const W = 1275
 const H = 1650
@@ -50,6 +55,51 @@ beforeAll(async () => {
 const engine = (): Promise<Tess> =>
   createTess({ factory, wasmModule, traineddata: { eng } }, ['eng'])
 
+/** An engine with the glue's own API object, to call it directly. */
+async function rawEngine(): Promise<{ tess: Tess; api: TessApi }> {
+  const apis: TessApi[] = []
+  const tess = await createTess(
+    {
+      factory: async (o) => {
+        const m = await factory(o)
+        const Api = m.TessBaseAPI
+        function Keep(): TessApi {
+          apis.push(new Api())
+          return apis[0]
+        }
+        m.TessBaseAPI = Keep as unknown as typeof Api
+        return m
+      },
+      wasmModule,
+      traineddata: { eng }
+    },
+    ['eng']
+  )
+  return { tess, api: apis[0] }
+}
+
+/** Two six-line paragraphs of bitmap text with a full-width rule between them. */
+function ruled(): Gray {
+  const data = new Uint8Array(W * H).fill(255)
+  // Another word order on every line: gaps that line up would be read as columns.
+  const words = ['HELLO', 'WORLD', 'RED', 'OLDER', 'WHEEL', 'LOWER', 'HOLE', 'DOOR', 'WE', 'HEROD']
+  let w = 0
+  for (const top of [100, 500])
+    for (let line = 0; line < 6; line++) {
+      let text = ''
+      for (; text.length < 48; w += 3) text += words[(w + line * line) % words.length] + ' '
+      const strip = trialStrip(text.slice(0, 48).trimEnd(), 3)
+      // The text's own rows: trialStrip puts a 40 px margin around 7 × 3 px of glyphs.
+      for (let y = 0; y < 21; y++)
+        data.set(
+          strip.data.subarray((40 + y) * strip.width, (41 + y) * strip.width),
+          (top + line * 40 + y) * W + 100
+        )
+    }
+  for (let y = 400; y < 405; y++) data.fill(0, y * W + 140, y * W + 1000)
+  return { width: W, height: H, data }
+}
+
 const stable = (o: RecognizeOutcome): unknown => ({
   raw: o.raw,
   chosen: o.chosen,
@@ -66,6 +116,77 @@ describe('tier 1: layout on the real glue', () => {
     expect(t.broken).toBe(false)
     expect(t.recognize(blank, fullPageParams(DPI)).hocr).toContain('ocr_page')
     t.end()
+  })
+
+  it('text and a rule: blocks with their lines; reusing the layout changes nothing', async () => {
+    const img = ruled()
+    const params = fullPageParams(DPI)
+    const fresh = await engine()
+    const want = fresh.recognize(img, params).hocr
+    expect(want.match(/class='ocrx_word'/g)!.length).toBeGreaterThan(20)
+    fresh.end()
+
+    const t = await engine()
+    const blocks = t.layout(img, params)!
+    const text = blocks.filter((b) => TEXT_TYPES.has(b.type))
+    // Every one of the 12 printed lines is in a text block's line (some are cut at word gaps).
+    for (const top of [100, 500])
+      for (let y = top + 10; y < top + 240; y += 40)
+        expect(text.some((b) => b.lines.some((l) => l.y0 < y && y < l.y1))).toBe(true)
+    expect(blocks.map((b) => b.type)).toContain(12) // the rule
+    // A fresh engine's first Recognize reuses the layout.
+    expect(t.recognizeLaidOut().hocr === want).toBe(true)
+    // The same after another page, and for a plain Recognize after a layout nobody reused.
+    t.recognize(marks(25, 2, 42, 12), params)
+    expect(t.layout(img, params)).toEqual(blocks)
+    expect(t.recognizeLaidOut().hocr === want).toBe(true)
+    expect(t.layout(img, params)).toEqual(blocks)
+    expect(t.recognize(img, params).hocr === want).toBe(true)
+    expect(t.stderrCount).toBe(0)
+    t.end()
+  })
+
+  it('the wrapper gives −1 for a row or field that does not exist', async () => {
+    const { tess, api } = await rawEngine()
+    expect(api.AnalyseLayout()).toBe(-1) // no image yet
+    expect(api.LayoutValue(0, 0)).toBe(-1)
+    const img = ruled()
+    const rows = tess.layout(img, fullPageParams(DPI))!.reduce((n, b) => n + 1 + b.lines.length, 0)
+    expect(api.AnalyseLayout()).toBe(rows)
+    for (let f = 0; f < 6; f++) expect(api.LayoutValue(rows - 1, f)).toBeGreaterThanOrEqual(0)
+    const max = 2 ** 31 - 1
+    for (const [row, field] of [
+      [-1, 0],
+      [rows, 0],
+      [max, 0],
+      [-max - 1, 0],
+      [715_827_883, 0], // × 6 fields wraps past 2^32
+      [0, -1],
+      [0, 6],
+      [0, max],
+      [0, -max - 1]
+    ])
+      expect(api.LayoutValue(row, field), `${row}, ${field}`).toBe(-1)
+    // A blank page: no layout, and the last one's rows are gone.
+    expect(
+      tess.layout(
+        { width: W, height: H, data: new Uint8Array(W * H).fill(255) },
+        fullPageParams(DPI)
+      )
+    ).toBeNull()
+    expect(api.LayoutValue(0, 0)).toBe(-1)
+    tess.end()
+  })
+
+  it('the wrapper frees the iterator: 100,000 layouts do not grow the heap', async () => {
+    const { tess, api } = await rawEngine()
+    // One short line, so a layout of the image already loaded takes microseconds.
+    expect(tess.layout(trialStrip(), fullPageParams(300))).not.toBeNull()
+    for (let i = 0; i < 1000; i++) api.AnalyseLayout()
+    const before = tess.heapBytes()
+    for (let i = 0; i < 100_000; i++) if (api.AnalyseLayout() < 2) throw new Error('lost layout')
+    expect(tess.heapBytes()).toBe(before)
+    tess.end()
   })
 
   it.each([

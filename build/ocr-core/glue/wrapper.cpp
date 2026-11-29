@@ -11,13 +11,29 @@
 // - Init(datapath, language, oem) with a plain int OEM (the IDL has no enum).
 // - GetHOCRText(page) returns a buffer this object owns until the next call (Tesseract's own
 //   result is new[]-allocated and the binder would never free it: one leaked hOCR string per page).
+// - AnalyseLayout(): Tesseract's page layout (no recognition) copied into plain ints this object
+//   owns until the next call, and LayoutValue(row, field) to read them. Returns the number of rows,
+//   or -1 when Tesseract returned no iterator (no blocks, or the layout failed: it does not say
+//   which). The iterator never reaches JavaScript: it points into this object's results, so it must
+//   not outlive them, and the binder wraps a null return in an object that traps when used. Here it
+//   is freed on every return. Each row is one block or one text line:
+//     0: 0 = a block, 1 = a text line of the last block row; 1: the block's PolyBlockType;
+//     2-5: left, top, right, bottom in image pixels (right and bottom exclusive).
+//   Blocks come in reading order, each followed by its lines (a rule or a picture usually has one
+//   placeholder line, its own box). A Recognize straight afterwards reuses this layout;
+//   SetImageFile drops it. Reading values leaves the layout as it is.
 
+#include <array>
+#include <cstddef>
 #include <cstdio>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include <allheaders.h>
 #include <tesseract/baseapi.h>
 #include <tesseract/ocrclass.h>
+#include <tesseract/pageiterator.h>
 
 namespace pdfx {
 
@@ -51,8 +67,35 @@ class TessBaseAPI : public tesseract::TessBaseAPI {
     return hocr_.c_str();
   }
 
+  int AnalyseLayout() {
+    layout_.clear();
+    // false: the words are left as they are for a Recognize that follows.
+    const std::unique_ptr<tesseract::PageIterator> it(
+        tesseract::TessBaseAPI::AnalyseLayout(false));
+    if (it == nullptr) return -1;
+    do {
+      if (it->IsAtBeginningOf(tesseract::RIL_BLOCK)) AddRow(*it, tesseract::RIL_BLOCK, 0);
+      AddRow(*it, tesseract::RIL_TEXTLINE, 1);
+    } while (it->Next(tesseract::RIL_TEXTLINE));
+    // A row is 24 bytes and memory stops at 2 GiB, so the count always fits an int.
+    return static_cast<int>(layout_.size());
+  }
+
+  // -1 (never a value of a row) when there is no such row or field.
+  int LayoutValue(int row, int field) const {
+    if (row < 0 || static_cast<size_t>(row) >= layout_.size()) return -1;
+    if (field < 0 || static_cast<size_t>(field) >= layout_[row].size()) return -1;
+    return layout_[row][field];
+  }
+
  private:
+  void AddRow(const tesseract::PageIterator &it, tesseract::PageIteratorLevel level, int kind) {
+    int l, t, r, b;
+    if (it.BoundingBox(level, &l, &t, &r, &b)) layout_.push_back({kind, it.BlockType(), l, t, r, b});
+  }
+
   std::string hocr_;
+  std::vector<std::array<int, 6>> layout_;
 };
 
 #include "glue.cpp"
