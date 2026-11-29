@@ -492,6 +492,76 @@ describe('Install from file… of a file PDFx can’t verify (D6)', () => {
     expect(q('.ocr-picker-footer [role="status"]')).toBeNull()
   })
 
+  describe('focus after Install anyway, when the picker stays open: the search box', () => {
+    /** Install anyway pressed by keyboard, with React scheduling its render as the app does. */
+    const installAnyway = async (): Promise<void> => {
+      await click(button('Install from file…'))
+      const confirm = button(UNTRUSTED_COPY.confirm)!
+      confirm.focus()
+      const env = globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
+      env.IS_REACT_ACT_ENVIRONMENT = false
+      try {
+        confirm.click()
+        // Not inside act(), which renders at other times than the app: a focus call that comes
+        // too early (before the search box is back) must fail here too.
+        await vi.waitFor(() =>
+          expect(q('.ocr-picker-footer [role="status"]')?.textContent).toBeTruthy()
+        )
+        await settle()
+      } finally {
+        env.IS_REACT_ACT_ENVIRONMENT = true
+      }
+      expect(q('.ocr-untrusted')).toBeNull()
+    }
+    const status = (): string | null | undefined =>
+      q('.ocr-picker-footer [role="status"]')?.textContent
+    const search = (): Element | null => q('input[aria-label="Search languages"]')
+
+    beforeEach(() => {
+      api.installResult = NEEDS
+    })
+
+    it('its language is chosen already (a missing file added back)', async () => {
+      await store.setSettings({ 'ocr.languages': ['eng', 'qab_cdef'] })
+      await openDialog()
+      await click(button('+ Add language'))
+      await installAnyway()
+      expect(status()).toBe('“My Model” (not verified) is installed.')
+      expect(chips()).toEqual(['English', `My Model${NOT_VERIFIED}`])
+      expect(search()).not.toBeNull()
+      expect(document.activeElement).toBe(search())
+    })
+
+    it('the most languages are chosen already, so it is not added', async () => {
+      // "+ Add language" is gone then: the list shows when the language a chip's [Download] is
+      // asking about leaves the catalogue.
+      await store.setSettings({ 'ocr.languages': ['eng', 'deu', 'rus'] })
+      await openDialog()
+      await click(q('.ocr-lang-chip-download'))
+      api.items = api.items.filter((l) => l.code !== 'rus')
+      await act(async () => {
+        await packs.refresh()
+      })
+      expect(button('+ Add language')).toBeUndefined()
+      await installAnyway()
+      expect(status()).toBe('“My Model” (not verified) is installed.')
+      expect(chips()).toHaveLength(3)
+      expect(chips().join()).not.toContain('My Model')
+      expect(search()).not.toBeNull()
+      expect(document.activeElement).toBe(search())
+    })
+
+    it('the trial refused the file', async () => {
+      api.untrustedResult = { ok: false, error: 'invalid-file' }
+      await openDialog()
+      await click(button('+ Add language'))
+      await installAnyway()
+      expect(status()).toBe(INSTALL_INVALID)
+      expect(search()).not.toBeNull()
+      expect(document.activeElement).toBe(search())
+    })
+  })
+
   it('a trial that could not run does not blame the file', async () => {
     api.installResult = NEEDS
     for (const fails of [false, true]) {

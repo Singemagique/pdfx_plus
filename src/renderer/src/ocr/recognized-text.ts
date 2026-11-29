@@ -18,12 +18,14 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { bcp47FromTesseract } from '../../../shared/ocr/lang'
 import { CAL_THRESHOLDS } from '../../../shared/ocr/calibration'
+import { isUserLang } from '../../../shared/ocr/protocol'
 import { ocrLines, type PackedOcrPage } from '../../../shared/ocr/types'
 import { useEdits } from '../edit/EditProvider'
 import { makePageKey } from '../edit/model'
 import type { PageWindow } from '../page-geometry'
 import type { PageEntry } from '../types'
 import type { OcrFindSupply } from './ocr-find-supply'
+import { langName, UNNAMED_USER_LANG } from './ocr-ui'
 import { readSavedLayer, type SavedRun } from './saved-layer'
 
 // ---------------------------------------------------------------------------------------------
@@ -219,8 +221,16 @@ export function engineLabel(engineId: string | null): string {
 }
 
 let displayNames: Intl.DisplayNames | null | undefined
-/** "English, German" for ['eng', 'deu'] (the Tesseract code when no name is known). */
-export function languageNames(langs: readonly string[]): string {
+/**
+ * "English, German" for ['eng', 'deu'] (the Tesseract code when no name is known). One of the
+ * user's own files is never shown by its code: it has its label, marked as not verified, while it
+ * is in `installed`. `langName` can still know the label of a file removed this session, so the
+ * label alone does not say the file is there.
+ */
+export function languageNames(
+  langs: readonly string[],
+  installed: ReadonlySet<string> = new Set()
+): string {
   if (displayNames === undefined) {
     try {
       displayNames = new Intl.DisplayNames(['en'], { type: 'language' })
@@ -230,6 +240,7 @@ export function languageNames(langs: readonly string[]): string {
   }
   return langs
     .map((code) => {
+      if (isUserLang(code)) return installed.has(code) ? langName(code) : UNNAMED_USER_LANG
       const tag = bcp47FromTesseract(code)
       if (tag === 'und' || !displayNames) return code
       try {
@@ -244,13 +255,16 @@ export function languageNames(langs: readonly string[]): string {
 const plural = (n: number, one: string, many: string): string =>
   n === 0 ? `no ${many}` : `${n} ${n === 1 ? one : many}`
 
-/** The header line: "Built-in engine · English, German · 3 low-confidence words". */
-export function headerText(view: RecognizedTextView): string {
+/**
+ * The header line: "Built-in engine · English, German · 3 low-confidence words". `installed`: the
+ * installed languages (`languageNames`).
+ */
+export function headerText(view: RecognizedTextView, installed?: ReadonlySet<string>): string {
   if (view.source === 'none') return 'No recognized text on this page'
   if (view.source === 'pending') return 'Updating for redactions…'
   if (view.source === 'saved') return 'Recognized text saved in this file · confidence not kept'
   const parts = [engineLabel(view.engineId)]
-  if (view.langs.length) parts.push(languageNames(view.langs))
+  if (view.langs.length) parts.push(languageNames(view.langs, installed))
   parts.push(
     view.confidence
       ? plural(view.low.length, 'low-confidence word', 'low-confidence words')

@@ -445,6 +445,9 @@ export function langLabel(code: string): string {
   return n[0] === n[1] ? n[0] : `${n[0]} — ${n[1]}`
 }
 
+/** One of the user's own files with no label to show (in a sentence or a list). */
+export const UNNAMED_USER_LANG = 'a language file you added'
+
 /**
  * The English name ("Russian"), for sentences; the code when PDFx does not know it. One of the
  * user's own files is always marked: its label comes from a file name and can say anything.
@@ -452,7 +455,7 @@ export function langLabel(code: string): string {
 export function langName(code: string): string {
   const name = names(code)?.[1]
   if (!isUserLang(code)) return name ?? code
-  return name ? `“${name}” (not verified)` : 'a language file you added'
+  return name ? `“${name}” (not verified)` : UNNAMED_USER_LANG
 }
 
 const joinNames = (list: readonly string[]): string =>

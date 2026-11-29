@@ -101,7 +101,7 @@ async function open(props: Partial<RecognizeDialogProps> = {}): Promise<Recogniz
     root.render(
       createElement(OcrUiProvider, {
         value: { store, supply: null, actions: NULL_OCR_ACTIONS },
-        docs,
+        docs: all.docs,
         children: createElement(RecognizeDialog, all)
       } as never)
     )
@@ -445,5 +445,48 @@ describe('RecognizeDialog', () => {
     expect(dialog().textContent).not.toContain('skipped')
     await open()
     expect(dialog().textContent).not.toContain('skipped')
+  })
+
+  it('does not offer the page in view when its protected PDF doesn’t allow recognition', async () => {
+    const protectedDoc = (id: string, rights: number): DocEntry => {
+      const s = source(id)
+      s.protection = { revision: 3, rawP: -3904 | rights, rights, readable: true }
+      return doc(id, [pageOf(s, 0)])
+    }
+    const locked = protectedDoc('locked', 0x8) // changes, but no copying of text
+    const allowed = protectedDoc('allowed', 0x8 | 0x10)
+    /** Open the dialog with `d`'s page in view. */
+    const openOn = async (
+      d: DocEntry,
+      all: DocEntry[],
+      props: Partial<RecognizeDialogProps> = {}
+    ): Promise<void> => {
+      store.reconcile(all)
+      const focusPageKey = makePageKey(d.pages[0].source.id, 0)
+      expect(store.getPageState(focusPageKey)).not.toBeNull()
+      await open({ docs: all, focusDocId: d.id, focusPageKey, ...props })
+    }
+    const note =
+      '1 page of a protected PDF is skipped: its permissions don’t allow adding searchable text.'
+
+    // Nothing else to recognise: the button is off, and the note says why.
+    await openOn(locked, [locked])
+    expect(radios()).toEqual(['Scanned pages in all documents (0)'])
+    expect(button('Recognize 0 pages')?.disabled).toBe(true)
+    expect(dialog().textContent).toContain(note)
+    // Other pages can still be recognised.
+    await openOn(locked, [...docs, locked], { inFullView: false })
+    expect(radios()).toEqual(['Scanned pages in all documents (4)'])
+    expect(button('Recognize 4 pages')?.disabled).toBe(false)
+    expect(dialog().textContent).toContain(note)
+    // Nor for Replace, which would record a choice for a page that can't get its text.
+    await openOn(locked, [locked], { mode: 'replace' })
+    expect(radios()).toEqual(['Pages with recognized text in all documents (0)'])
+    expect(button('Replace text on 0 pages')?.disabled).toBe(true)
+    // A protected PDF that allows recognition is offered like any other.
+    await openOn(allowed, [locked, allowed])
+    expect(radios()).toContain('This page')
+    expect(button('Recognize 1 page')?.disabled).toBe(false)
+    expect(dialog().textContent).toContain(note) // the locked page only
   })
 })
