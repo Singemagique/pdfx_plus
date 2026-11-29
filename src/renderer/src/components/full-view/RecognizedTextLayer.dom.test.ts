@@ -36,6 +36,8 @@ import {
   UNDERLINE_THRESHOLD,
   type RecognizedTextView
 } from '../../ocr/recognized-text'
+import { createLangPacks, type LangPacksApi } from '../../ocr/lang-packs'
+import { NULL_OCR_ACTIONS, OcrUiProvider } from '../../ocr/OcrContext'
 import { readSavedLayer } from '../../ocr/saved-layer'
 import { createOcrFindSupply, type OcrFindSupply } from '../../ocr/ocr-find-supply'
 import { createOcrStore, type OcrStore } from '../../ocr/ocr-store'
@@ -53,6 +55,7 @@ import {
 } from '../../ocr/test-utils/fake-ocr'
 import { createFindEngine } from '../../search/engine'
 import type { PageText } from '../../search/extract'
+import type { LangPackInfo } from '../../../../shared/ocr/lang-packs'
 import { defaultSettings } from '../../../../shared/settings'
 import { ENGINE_ID, PIPELINE_VERSION } from '../../../../shared/ocr/engine/tess-core'
 import { pack, type OcrWord, type PackedOcrPage } from '../../../../shared/ocr/types'
@@ -452,6 +455,67 @@ describe('rendering', () => {
       'Another engine · xyz · 1 low-confidence word'
     )
     expect(headerText({ ...base, source: 'none' })).toBe('No recognized text on this page')
+  })
+
+  it('names the user’s own language files as not verified, never by their internal code', async () => {
+    const OWN = 'qpg_ypql'
+    const file: LangPackInfo = {
+      code: OWN,
+      name: 'My Model',
+      nativeName: 'My Model',
+      origin: 'user',
+      bytes: 9000,
+      host: '',
+      url: '',
+      state: 'installed'
+    }
+    let list: LangPackInfo[] = []
+    const api: LangPacksApi = {
+      list: async () => list,
+      download: async () => ({ ok: false, error: 'offline' }),
+      cancel: async () => {},
+      installFromFile: async () => ({ ok: false, error: 'cancelled' }),
+      removeUser: async () => {
+        list = []
+        return true
+      },
+      onProgress: () => () => {}
+    }
+    const langs = createLangPacks(api)
+    const page = ocrPage([[['fine', 0.99]]], { langs: ['eng', OWN] })
+    disconnect = connectRecognizedText(fakeSupply(new Map([[KEY, page]])))
+    setRecognizedTextShown(true)
+    const named = 'Built-in engine · English, “My Model” (not verified) · no low-confidence words'
+    const missing = 'Built-in engine · English, a language file you added · no low-confidence words'
+    try {
+      await act(async () =>
+        root.render(
+          createElement(OcrUiProvider, {
+            value: { store: null, supply: null, actions: NULL_OCR_ACTIONS, langs },
+            docs: [],
+            children: createElement(Harness)
+          })
+        )
+      )
+      await act(async () => settle())
+      // Not on this computer, and never named: what a restart without the file looks like.
+      expect(headerMain()).toBe(missing)
+      expect(document.body.innerHTML).not.toContain(OWN)
+      // The header follows the list while the page is shown: added back, then removed (its name
+      // is still known then, but the file is gone).
+      list = [file]
+      await act(async () => {
+        await langs.refresh()
+      })
+      expect(headerMain()).toBe(named)
+      expect(document.body.innerHTML).not.toContain(OWN)
+      await act(async () => {
+        await langs.removeUser(OWN)
+      })
+      expect(headerMain()).toBe(missing)
+    } finally {
+      langs.dispose()
+    }
   })
 
   it('a page with no recognised text says so, and draws nothing', async () => {
