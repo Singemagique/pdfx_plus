@@ -24,7 +24,9 @@ import {
   RESOURCES_TESSDATA_DIR
 } from './process/engine-manifest'
 import { getMainWindow } from '../window'
-import { langPacks, registerOcrLangs } from './lang-host'
+import { langPacks, registerOcrLangs, setLangValidator } from './lang-host'
+import { validateInChild } from './lang-validate'
+import { OCR_VALIDATE_ARG } from './process/validate-arg'
 import {
   OcrSupervisor,
   SERVICE_NAME,
@@ -56,13 +58,16 @@ function pdfiumWasmPath(): string {
 /**
  * The Tesseract core and the bundled languages. Packaged: `resources/ocr/` and
  * `resources/ocr/tessdata/`, copied there by electron-builder `extraResources` (never in the
- * asar). Dev and tests: the same files straight from node_modules. The utility process checks every
- * one against the compiled manifest before it uses it.
+ * asar). Dev and tests: the same files where extraResources takes them from (the core in
+ * vendor/tesseract-core, the data in node_modules). The utility process checks every one against
+ * the compiled manifest before it uses it.
  */
 export function ocrEnginePaths(): Omit<OcrPaths, 'pdfiumWasm'> {
   // Plus the downloaded / installed / admin-provisioned catalogue languages main has verified
-  // (PR9); the bundled files win for their own codes.
+  // (PR9), and the user's own files with their records (D6); the bundled files win for their
+  // own codes.
   const installed = langPacks().paths()
+  const userData = langPacks().userRecords()
   if (app.isPackaged) {
     const dir = join(process.resourcesPath, RESOURCES_OCR_DIR)
     const data = join(process.resourcesPath, RESOURCES_TESSDATA_DIR)
@@ -73,7 +78,8 @@ export function ocrEnginePaths(): Omit<OcrPaths, 'pdfiumWasm'> {
         ...Object.fromEntries(
           Object.entries(ENGINE_DATA).map(([lang, f]) => [lang, join(data, f.file)])
         )
-      }
+      },
+      userData
     }
   }
   const root = app.getAppPath()
@@ -84,7 +90,8 @@ export function ocrEnginePaths(): Omit<OcrPaths, 'pdfiumWasm'> {
       ...Object.fromEntries(
         Object.entries(ENGINE_DATA).map(([lang, f]) => [lang, join(root, f.source)])
       )
-    }
+    },
+    userData
   }
 }
 
@@ -157,9 +164,26 @@ export function registerOcr(): void {
     update()
   })
   app.on('before-quit', () => supervisor?.dispose())
-  // Language packs (PR9): a newly verified language goes to a running utility process at once; a
-  // child that starts later reads them in its init.
-  registerOcrLangs((paths) => supervisor?.setLanguages(paths))
+  // The trial of an unverified language file (D6): its own throwaway utility process each time,
+  // never the session's (lang-validate.ts).
+  setLangValidator((req) =>
+    validateInChild(
+      {
+        fork: (modulePath, args, options) =>
+          utilityProcess.fork(modulePath, args, options) as unknown as ChildLike,
+        modulePath: ocrProcessPath,
+        arg: OCR_VALIDATE_ARG,
+        platform: process.platform,
+        env: process.env,
+        log: (line) => console.warn(line)
+      },
+      { ...req, ocrCore: ocrEnginePaths().ocrCore }
+    )
+  )
+  // Language packs (PR9): a change of the installed set goes to a running utility process at once
+  // (the complete set: a removed user file leaves it too); a child that starts later reads them in
+  // its init.
+  registerOcrLangs((paths, userData) => supervisor?.setLanguages(paths, userData))
 }
 
 /**

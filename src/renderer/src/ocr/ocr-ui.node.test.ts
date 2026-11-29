@@ -27,6 +27,7 @@ import {
   consentCopy,
   downloadErrorCopy,
   formatSize,
+  INSTALL_TOO_MANY,
   installErrorCopy,
   langName,
   langOption,
@@ -395,6 +396,10 @@ describe('language packs copy (PR9)', () => {
     expect(needsLanguageCopy(['rus'])).toBe('Needs Russian language data')
     expect(needsLanguageCopy(['rus', 'jpn'])).toBe('Needs Russian and Japanese language data')
     expect(needsLanguageCopy([])).toBe(ISSUE_COPY['needs-language'])
+    // The user's own files: never the internal code, never a download.
+    expect(needsLanguageCopy(['qab_zzzz', 'rus'])).toBe(
+      'Needs Russian language data, and a language file you added (no longer available). Add it again with Install from file… in Recognize Text.'
+    )
   })
 
   it('download and install outcomes never echo a path or a server message', () => {
@@ -423,14 +428,20 @@ describe('language packs copy (PR9)', () => {
     expect(installErrorCopy({ ok: false, error: 'cancelled' })).toBeNull()
     expect(installErrorCopy({ ok: true, code: 'rus' })).toBeNull()
     expect(installErrorCopy({ ok: false, error: 'unknown-file' })).toBe(
-      'This file isn’t one of the language files PDFx knows. PDFx 1.1.4 only installs its own language files. Each language has its own <code>.traineddata.gz file; when a download can’t finish, PDFx names the file and where to get it.'
+      'This file isn’t one of the language files PDFx knows. Each language has its own <code>.traineddata.gz file; when a download can’t finish, PDFx names the file and where to get it.'
     )
     expect(installErrorCopy({ ok: false, error: 'wrong-type' })).toBe(
       installErrorCopy({ ok: false, error: 'unknown-file' })
     )
     // In a language's prompt, the refusal names the file that language needs.
     expect(installErrorCopy({ ok: false, error: 'unknown-file' }, ell)).toBe(
-      'This file isn’t one of the language files PDFx knows. PDFx 1.1.4 only installs its own language files. Greek needs ell.traineddata.gz, from the address above.'
+      'This file isn’t one of the language files PDFx knows. Greek needs ell.traineddata.gz, from the address above.'
+    )
+    // Full: say so in the language list, but in a prompt that file would be wrong either way.
+    expect(installErrorCopy({ ok: false, error: 'too-many' })).toBe(INSTALL_TOO_MANY)
+    expect(INSTALL_TOO_MANY).toContain('24 language files')
+    expect(installErrorCopy({ ok: false, error: 'too-many' }, ell)).toBe(
+      installErrorCopy({ ok: false, error: 'unknown-file' }, ell)
     )
   })
 

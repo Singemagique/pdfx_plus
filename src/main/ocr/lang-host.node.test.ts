@@ -2,8 +2,10 @@
 // answered; only a catalogue-shaped code crosses; Install from file… opens main's own dialog (the
 // renderer never names a path); downloads go through `net.fetch` in main; the `login` hook marks a
 // proxy challenge on our download as a sign-in PDFx can't give, and leaves every other one alone.
+// The same guards hold for the three channels behind the "can't verify" confirmation (D6): only a
+// token main minted, or a user language code, crosses.
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -39,8 +41,16 @@ vi.mock('electron', () => ({
 }))
 vi.mock('../window', () => ({ getMainWindow: () => h.window }))
 
-import { LANG_CHANNELS } from '../../shared/ocr/lang-packs'
-import { langPacks, langPacksDir, registerOcrLangs } from './lang-host'
+import { LANG_CHANNELS, type LangInstallResult } from '../../shared/ocr/lang-packs'
+import { USER_LANG_RE } from '../../shared/ocr/protocol'
+import { fakeTraineddata } from '../../shared/ocr/test-utils/fake-traineddata'
+import {
+  langPacks,
+  langPacksDir,
+  registerOcrLangs,
+  setLangValidator,
+  userLangDir
+} from './lang-host'
 
 const fromApp = { sender: h.webContents, senderFrame: h.webContents.mainFrame }
 const fromSubframe = { sender: h.webContents, senderFrame: { id: 'iframe' } }
@@ -66,7 +76,10 @@ describe('lang-host IPC', () => {
       LANG_CHANNELS.list,
       LANG_CHANNELS.download,
       LANG_CHANNELS.cancel,
-      LANG_CHANNELS.installFile
+      LANG_CHANNELS.installFile,
+      LANG_CHANNELS.installUntrusted,
+      LANG_CHANNELS.discardUntrusted,
+      LANG_CHANNELS.removeUser
     ])
       expect(h.handlers.has(c), c).toBe(true)
     expect(langPacksDir()).toBe(join(h.userData.current, 'ocr', 'tessdata', '4.0.0_best_int'))
@@ -142,9 +155,10 @@ describe('lang-host IPC', () => {
     const f = join(h.userData.current, 'not-a-language.traineddata')
     writeFileSync(f, 'nope')
     h.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [f] })
+    // Not a catalogue file, and not a Tesseract file at all: refused before any confirmation.
     expect(await call(LANG_CHANNELS.installFile, fromApp)).toEqual({
       ok: false,
-      error: 'unknown-file'
+      error: 'invalid-file'
     })
     expect(await call(LANG_CHANNELS.installFile, fromSubframe)).toEqual({
       ok: false,
@@ -152,6 +166,86 @@ describe('lang-host IPC', () => {
     })
     expect(h.showOpenDialog).toHaveBeenCalledTimes(2)
     expect(installed).toEqual([])
+  })
+
+  describe('the user’s own files (installUntrusted, discardUntrusted, removeUser)', () => {
+    const validate = vi.fn(async () => ({ ok: true as const }))
+    const staged = (): string[] =>
+      (existsSync(userLangDir()) ? readdirSync(userLangDir()) : []).filter((f) =>
+        f.endsWith('.part')
+      )
+    let seed = 40
+    /** Stage a new unverified file through the real channel; its token. */
+    const stage = async (): Promise<string> => {
+      const f = join(h.userData.current, `model-${++seed}.traineddata`)
+      writeFileSync(f, fakeTraineddata([17, 18, 21, 22, 23], 500, seed))
+      h.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [f] })
+      const r = (await call(LANG_CHANNELS.installFile, fromApp)) as LangInstallResult
+      if (r.ok || r.error !== 'needs-confirmation') throw new Error('expected a confirmation')
+      expect(staged()).toHaveLength(1)
+      return r.token
+    }
+    beforeEach(() => {
+      validate.mockClear()
+      setLangValidator(validate)
+    })
+
+    it('a confirmation from anywhere but the app window’s top frame does nothing', async () => {
+      const token = await stage()
+      for (const from of [fromSubframe, fromOther]) {
+        expect(await call(LANG_CHANNELS.installUntrusted, from, token)).toEqual({
+          ok: false,
+          error: 'cancelled'
+        })
+        expect(await call(LANG_CHANNELS.discardUntrusted, from, token)).toBeUndefined()
+      }
+      // Neither tried, installed nor deleted: the question is still the user's to answer.
+      expect(validate).not.toHaveBeenCalled()
+      expect(staged()).toHaveLength(1)
+      await call(LANG_CHANNELS.discardUntrusted, fromApp, token)
+      expect(staged()).toEqual([])
+      expect(await call(LANG_CHANNELS.installUntrusted, fromApp, token)).toEqual({
+        ok: false,
+        error: 'expired'
+      })
+      expect(validate).not.toHaveBeenCalled()
+    })
+
+    it('takes a token main could have minted and nothing else', async () => {
+      const token = await stage()
+      const bad = ['x', token.slice(1), `${token}0`, token.toUpperCase() + '!', '../a', 42, null]
+      for (const t of [...bad, 'G'.repeat(32), { token }]) {
+        expect(() => call(LANG_CHANNELS.installUntrusted, fromApp, t)).toThrow(/invalid token/)
+        await expect(call(LANG_CHANNELS.discardUntrusted, fromApp, t)).rejects.toThrow(
+          /invalid token/
+        )
+      }
+      expect(validate).not.toHaveBeenCalled()
+      expect(staged()).toHaveLength(1)
+      await call(LANG_CHANNELS.discardUntrusted, fromApp, token)
+    })
+
+    it('confirmed: the trial runs, the file is installed; only the app window can remove it, by its code', async () => {
+      const token = await stage()
+      const r = (await call(LANG_CHANNELS.installUntrusted, fromApp, token)) as LangInstallResult
+      if (!r.ok) throw new Error(r.error)
+      expect(validate).toHaveBeenCalledTimes(1)
+      expect(r.code).toMatch(USER_LANG_RE)
+      expect(installed.at(-1)).toHaveProperty(r.code)
+      const listed = (): boolean =>
+        langPacks()
+          .list()
+          .some((l) => l.code === r.code)
+      for (const from of [fromSubframe, fromOther])
+        expect(await call(LANG_CHANNELS.removeUser, from, r.code)).toBe(false)
+      for (const bad of ['eng', 'rus', '../a', `${r.code}/../x`, r.code.toUpperCase(), 42, null])
+        expect(() => call(LANG_CHANNELS.removeUser, fromApp, bad)).toThrow(/invalid code/)
+      expect(listed()).toBe(true)
+      expect(await call(LANG_CHANNELS.removeUser, fromApp, r.code)).toBe(true)
+      expect(listed()).toBe(false)
+      expect(installed.at(-1)).not.toHaveProperty(r.code)
+      expect(readdirSync(userLangDir())).toEqual([])
+    })
   })
 
   it('the login hook only notes proxy challenges with no page behind them', () => {

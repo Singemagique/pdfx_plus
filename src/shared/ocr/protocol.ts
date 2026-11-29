@@ -154,6 +154,27 @@ export const TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/
 /** Tesseract language codes: `eng`, `chi_sim`, `deu_latf`. */
 export const LANG_RE = /^[a-z]{3}(?:_[a-z]{3,4})?$/
 
+/**
+ * The codes of the user's own language files (Install from file… of a file PDFx cannot verify,
+ * DESIGN.md D6): ISO 639-2's local-use range qaa–qtz plus a four-letter suffix, minted by main from
+ * the file's SHA-256. Inside LANG_RE (and the hOCR `lang` grammar, hocr.ts, which Tesseract fills
+ * with this code), so every validator, the stored settings and BCP 47 ('und') take them unchanged,
+ * and no Tesseract language uses the range.
+ */
+export const USER_LANG_RE = /^q[a-t][a-z]_[a-z]{4}$/
+
+export const isUserLang = (code: string): boolean => USER_LANG_RE.test(code)
+
+/** What a user language file must be (main measured it when it installed it). */
+export interface UserLangRecord {
+  /** Raw .traineddata bytes (user files are always stored raw). */
+  bytes: number
+  sha256: string
+}
+
+/** User language files are capped like any Install from file… (100 MB; lang-packs.ts). */
+const USER_LANG_MAX_BYTES = 100 * 1024 * 1024
+
 // ---------------------------------------------------------------------------------------------
 // Renderer → coordinator.
 
@@ -298,6 +319,12 @@ export interface OcrPaths {
    * each against the compiled manifest again before using it.
    */
   tessdata: Record<string, string>
+  /**
+   * The user's own language files among `tessdata` (USER_LANG_RE codes, raw `<code>.traineddata`
+   * only): the size and SHA-256 main recorded after their trial, which the coordinator and the
+   * threads check them against instead of the manifest. Absent = none.
+   */
+  userData?: Record<string, UserLangRecord>
 }
 
 export interface OcrInit {
@@ -312,11 +339,18 @@ export type MainToOcr =
   | { port: Record<string, never> }
   | { limits: OcrHostLimits }
   /**
-   * Languages that became available after `init` (a download or Install from file finished in
-   * main, or main's startup check of the installed files did): same shape and rules as
-   * `init.paths.tessdata`. Additive; never from the renderer.
+   * The installed set changed after `init` (a download or Install from file… finished in main,
+   * main's startup check of the installed files did, or the user removed one of their own files):
+   * the COMPLETE set of non-bundled languages, same shape and rules as `init.paths`. A language the
+   * coordinator had that is missing here is removed (its pages still queued end `needs-language`).
+   * Never from the renderer.
    */
-  | { languages: { tessdata: Record<string, string> } }
+  | {
+      languages: {
+        tessdata: Record<string, string>
+        userData?: Record<string, UserLangRecord>
+      }
+    }
   /** Ask for an immediate heartbeat. */
   | { heartbeat: Record<string, never> }
   | { shutdown: Record<string, never> }
@@ -850,10 +884,17 @@ const absolutePath: Check<string> = (x, path) => {
  * `{ <lang>: <absolute path to <lang>.traineddata.gz or <lang>.traineddata> }`: only the file the
  * manifest names for that language, never a directory or another name.
  */
+/**
+ * The most languages one `init` / `languages` message may name. One more and the coordinator drops
+ * the whole message (a dropped `init` leaves OCR off), so everything main can ever offer must fit:
+ * the bundled languages, the catalogue and MAX_USER_LANGS (a test checks).
+ */
+export const MAX_TESSDATA_LANGS = 64
+
 const tessdataPaths: Check<Record<string, string>> = (x, path) => {
   if (!isPlainObject(x)) fail(path, 'expected an object')
   const keys = Object.keys(x)
-  if (keys.length > 64) fail(path, 'too many languages')
+  if (keys.length > MAX_TESSDATA_LANGS) fail(path, 'too many languages')
   const out: Record<string, string> = {}
   for (const k of keys) {
     lang(k, `${path}.key`)
@@ -866,23 +907,73 @@ const tessdataPaths: Check<Record<string, string>> = (x, path) => {
   return out
 }
 
+const userLangRecord = object<UserLangRecord>({
+  bytes: int(1, USER_LANG_MAX_BYTES - 1),
+  sha256: sha256Hex
+})
+
+/**
+ * `tessdata` + `userData` together: every user code (USER_LANG_RE) in `tessdata` has a record and a
+ * raw `<code>.traineddata`, and every record names a user code in `tessdata`.
+ */
+function withUserData<
+  T extends { tessdata: Record<string, string>; userData?: Record<string, UserLangRecord> }
+>(base: Check<T>): Check<T> {
+  return (x, path) => {
+    const v = base(x, path)
+    const user = v.userData ?? {}
+    for (const k of Object.keys(user)) {
+      if (!USER_LANG_RE.test(k)) fail(`${path}.userData.key`, 'expected a user language code')
+      if (!Object.hasOwn(v.tessdata, k)) fail(`${path}.userData.${k}`, 'not in tessdata')
+    }
+    for (const [k, p] of Object.entries(v.tessdata)) {
+      if (!USER_LANG_RE.test(k)) continue
+      if (!Object.hasOwn(user, k)) fail(`${path}.tessdata.${k}`, 'user language without a record')
+      if (!p.endsWith(`${k}.traineddata`)) fail(`${path}.tessdata.${k}`, 'expected a raw file')
+    }
+    return v
+  }
+}
+
+const userDataMap: Check<Record<string, UserLangRecord>> = (x, path) => {
+  if (!isPlainObject(x)) fail(path, 'expected an object')
+  const keys = Object.keys(x)
+  if (keys.length > MAX_TESSDATA_LANGS) fail(path, 'too many languages')
+  const out: Record<string, UserLangRecord> = {}
+  for (const k of keys) {
+    lang(k, `${path}.key`)
+    out[k] = userLangRecord(x[k], `${path}.${k}`)
+  }
+  return out
+}
+
 const mainToOcr = message<MainToOcr>(
   {
     init: object<OcrInit>({
       limits: hostLimits,
-      paths: object<OcrPaths>({
-        pdfiumWasm: (x, path) => {
-          const p = absolutePath(x, path)
-          if (!/[\\/]pdfium\.wasm$/.test(p)) fail(path, 'expected pdfium.wasm')
-          return p
-        },
-        ocrCore: absolutePath,
-        tessdata: tessdataPaths
-      })
+      paths: withUserData(
+        object<OcrPaths>(
+          {
+            pdfiumWasm: (x, path) => {
+              const p = absolutePath(x, path)
+              if (!/[\\/]pdfium\.wasm$/.test(p)) fail(path, 'expected pdfium.wasm')
+              return p
+            },
+            ocrCore: absolutePath,
+            tessdata: tessdataPaths
+          },
+          { userData: userDataMap }
+        )
+      )
     }),
     port: empty,
     limits: hostLimits,
-    languages: object<{ tessdata: Record<string, string> }>({ tessdata: tessdataPaths }),
+    languages: withUserData(
+      object<{ tessdata: Record<string, string>; userData?: Record<string, UserLangRecord> }>(
+        { tessdata: tessdataPaths },
+        { userData: userDataMap }
+      )
+    ),
     heartbeat: empty,
     shutdown: empty
   },
@@ -936,4 +1027,75 @@ const ocrToMain = message<OcrToMain>(
  */
 export function parseOcrToMain(x: unknown): OcrToMain {
   return ocrToMain(x, 'OcrToMain')
+}
+
+// ---------------------------------------------------------------------------------------------
+// Main ⇄ the "pdfx-ocr-validate" utility process (the trial of a language file PDFx cannot verify
+// by hash; process/validate-lang.ts). One request, one answer, then main kills the child.
+
+export interface ValidateRequest {
+  /** The user code the file will be installed under (USER_LANG_RE). */
+  code: string
+  /** main's staged copy of the file (raw .traineddata). */
+  path: string
+  bytes: number
+  sha256: string
+  /** The directory holding tesseract-core-simd-lstm.{js,wasm} (checked against the manifest). */
+  ocrCore: string
+}
+
+export type MainToValidate = { validateLang: ValidateRequest }
+
+/** Why the trial refused the file (the child's own verdicts). */
+export const VALIDATE_FAILURES = [
+  'bad-request',
+  'mismatch', // not the size / SHA-256 main staged
+  'not-traineddata', // no Tesseract table of contents
+  'no-lstm', // no LSTM model (a legacy-only file)
+  'has-config', // carries its own engine settings (lang.config)
+  'engine', // the core did not load (not the file's fault)
+  'init', // Tesseract's Init refused it
+  'recognize', // Recognize failed on the trial strip
+  'parse', // the hOCR it produced did not parse
+  'stderr', // the engine printed errors
+  'oom', // the engine ran out of memory
+  'abort' // the engine aborted
+] as const
+export type ValidateFailure = (typeof VALIDATE_FAILURES)[number]
+
+export type ValidateToMain = {
+  validatedLang: { ok: boolean; reason?: ValidateFailure; tripwire: number }
+}
+
+const mainToValidate = message<MainToValidate>(
+  {
+    validateLang: object<ValidateRequest>({
+      code: pattern(USER_LANG_RE, 'a user language code'),
+      path: absolutePath,
+      bytes: int(1, USER_LANG_MAX_BYTES - 1),
+      sha256: sha256Hex,
+      ocrCore: absolutePath
+    })
+  },
+  'MainToValidate'
+)
+
+/** Validate main's request in the trial process. */
+export function parseMainToValidate(x: unknown): MainToValidate {
+  return mainToValidate(x, 'MainToValidate')
+}
+
+const validateToMain = message<ValidateToMain>(
+  {
+    validatedLang: object<{ ok: boolean; reason?: ValidateFailure; tripwire: number }>(
+      { ok: bool, tripwire: count },
+      { reason: oneOf(VALIDATE_FAILURES) }
+    )
+  },
+  'ValidateToMain'
+)
+
+/** Validate the trial process's answer in main (the less trusted side: it just ran the file). */
+export function parseValidateToMain(x: unknown): ValidateToMain {
+  return validateToMain(x, 'ValidateToMain')
 }

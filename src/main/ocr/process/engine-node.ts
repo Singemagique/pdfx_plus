@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { gunzipSync } from 'fflate'
 
-import { OcrError, type OcrPaths } from '../../../shared/ocr/protocol'
+import { OcrError, type OcrPaths, type UserLangRecord } from '../../../shared/ocr/protocol'
 import type { TessFactory } from '../../../shared/ocr/engine/tess-core'
 import type { LoadedEngine } from './coordinator'
 import {
@@ -110,14 +110,35 @@ export async function loadTraineddataGz(lang: string, path: string): Promise<Sha
 }
 
 /**
+ * What a user's own language file (D6) is checked against: its raw size and SHA-256 as main
+ * recorded them, raw only (a gzip never matches the empty gz hash, so it is refused).
+ */
+export function userManifest(rec: UserLangRecord): ManifestData {
+  return { file: '', source: '', bytes: -1, sha256: '', rawBytes: rec.bytes, rawSha256: rec.sha256 }
+}
+
+/**
  * A downloaded or installed language for a running coordinator (PR9): its verified bytes and the
  * SHA-256 that goes into every page's `dataHashes` (always the catalogue's gzipped hash, so one
- * language has one identity whichever form is on disk).
+ * language has one identity whichever form is on disk). A user's own file (`user` given) is
+ * checked against its record instead, raw only, and its identity is its raw SHA-256.
  */
 export async function loadLanguage(
   lang: string,
-  path: string
+  path: string,
+  user?: UserLangRecord
 ): Promise<{ data: SharedArrayBuffer; sha256: string }> {
+  if (user) {
+    const bytes = await readVerified(
+      path,
+      { bytes: user.bytes, sha256: user.sha256 },
+      `traineddata ${lang}`
+    )
+    if (isGzip(bytes)) throw new OcrError('init', `traineddata ${lang}: expected a raw file`)
+    const sab = new SharedArrayBuffer(bytes.byteLength)
+    new Uint8Array(sab).set(bytes)
+    return { data: sab, sha256: user.sha256 }
+  }
   const data = await loadTraineddataGz(lang, path)
   return { data, sha256: manifestDataFor(lang)!.sha256 }
 }

@@ -20,6 +20,8 @@ import { threadOptions } from './budget'
 import { Coordinator, type ParentLike, type WorkerLike } from './coordinator'
 import { loadEngine, loadLanguage } from './engine-node'
 import { OCR_SELFTEST_CRASH_ARG, OCR_SELFTEST_CRASH_DELAY_MS } from './selftest-arg'
+import { OCR_VALIDATE_ARG } from './validate-arg'
+import { runValidator } from './validate-lang'
 
 // The only files a worker_thread may be started from in this realm (no-network.ts guards Worker).
 allowThreadEntries([rasterThreadPath, recognizeThreadPath])
@@ -45,25 +47,37 @@ const availableMemory = (): number => {
   return typeof p.availableMemory === 'function' ? p.availableMemory() : totalmem() / 2
 }
 
-new Coordinator({
-  parent,
-  spawnRaster: () => spawn(rasterThreadPath),
-  spawnRecognize: () => spawn(recognizeThreadPath),
-  loadPdfium: async (path) => WebAssembly.compile(await readFile(path)),
-  loadEngine,
-  loadLanguage,
-  system: () => ({
-    totalmem: totalmem(),
-    availableMemory: availableMemory(),
-    cpus: availableParallelism()
-  }),
-  tripwire: tripwireCount,
-  tripwireIntact,
-  electronNet: electronNetStubbed,
-  selfCheck: () => selfCheck,
-  rss: () => process.memoryUsage.rss(),
-  exit: (code) => process.exit(code)
-})
+// A one-shot trial of an unverified language file (main's lang-validate.ts forked this child for
+// it): no coordinator, no threads, no renderer port. Main kills it after the answer.
+if (process.argv.includes(OCR_VALIDATE_ARG))
+  runValidator(parent, {
+    post: (msg) => parent.postMessage(msg),
+    tripwire: tripwireCount,
+    exit: (code) => process.exit(code)
+  })
+else startCoordinator(parent)
+
+function startCoordinator(parent: ParentLike): void {
+  new Coordinator({
+    parent,
+    spawnRaster: () => spawn(rasterThreadPath),
+    spawnRecognize: () => spawn(recognizeThreadPath),
+    loadPdfium: async (path) => WebAssembly.compile(await readFile(path)),
+    loadEngine,
+    loadLanguage,
+    system: () => ({
+      totalmem: totalmem(),
+      availableMemory: availableMemory(),
+      cpus: availableParallelism()
+    }),
+    tripwire: tripwireCount,
+    tripwireIntact,
+    electronNet: electronNetStubbed,
+    selfCheck: () => selfCheck,
+    rss: () => process.memoryUsage.rss(),
+    exit: (code) => process.exit(code)
+  })
+}
 
 // The self-test's crash phase only (selftest-arg.ts): main forked this child to crash.
 if (process.argv.includes(OCR_SELFTEST_CRASH_ARG))

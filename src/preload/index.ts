@@ -289,6 +289,13 @@ const api = {
     cancel: (code: string): Promise<void> => ipcRenderer.invoke(LANG_CHANNELS.cancel, code),
     installFromFile: (): Promise<LangInstallResult> =>
       ipcRenderer.invoke(LANG_CHANNELS.installFile),
+    // The answer to a `needs-confirmation` (an opaque token main minted; never a path).
+    installUntrusted: (token: string): Promise<LangInstallResult> =>
+      ipcRenderer.invoke(LANG_CHANNELS.installUntrusted, token),
+    discardUntrusted: (token: string): Promise<void> =>
+      ipcRenderer.invoke(LANG_CHANNELS.discardUntrusted, token),
+    removeUser: (code: string): Promise<boolean> =>
+      ipcRenderer.invoke(LANG_CHANNELS.removeUser, code),
     onProgress: (callback: (p: LangProgress) => void): (() => void) => {
       const listener = (_event: Electron.IpcRendererEvent, p: LangProgress): void => callback(p)
       ipcRenderer.on(LANG_CHANNELS.progress, listener)
