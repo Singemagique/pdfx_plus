@@ -34,8 +34,13 @@ vi.mock('node:zlib', async (original) => {
   }
 })
 
-import { INSTALL_MAX_BYTES, userLangLabel } from '../../shared/ocr/lang-packs'
-import { LANG_RE, USER_LANG_RE, type UserLangRecord } from '../../shared/ocr/protocol'
+import { INSTALL_MAX_BYTES, MAX_USER_LANGS, userLangLabel } from '../../shared/ocr/lang-packs'
+import {
+  LANG_RE,
+  MAX_TESSDATA_LANGS,
+  USER_LANG_RE,
+  type UserLangRecord
+} from '../../shared/ocr/protocol'
 import { checkUntrustedTraineddata } from '../../shared/ocr/tessdata-header'
 import { fakeTraineddata } from '../../shared/ocr/test-utils/fake-traineddata'
 import { LangPacks, type ValidateLang } from './lang-packs'
@@ -474,6 +479,60 @@ describe('Install from file… of a file PDFx cannot verify', () => {
     expect(installed.at(-1)).toEqual({ paths: {}, user: {} })
     expect(p.list().some((l) => l.code === done.code)).toBe(false)
     expect(await p.removeUser(done.code)).toBe(false)
+  })
+
+  it('never offers more files than one message to the utility process can name', async () => {
+    // One language too many and the coordinator drops the whole `init`: no OCR at all.
+    expect(
+      Object.keys(ENGINE_DATA).length + LANG_CATALOGUE.length + MAX_USER_LANGS
+    ).toBeLessThanOrEqual(MAX_TESSDATA_LANGS)
+
+    const s = setup()
+    const file = (seed: number): Uint8Array => fakeTraineddata(LSTM_FILE, 200, 100 + seed)
+    const codes: string[] = []
+    for (let i = 0; i < MAX_USER_LANGS - 1; i++)
+      codes.push(await installed(s, `m${i}.traineddata`, file(i)))
+    // Two questions open for the last place: the second answer is refused, its copy deleted.
+    const asked = [MAX_USER_LANGS, MAX_USER_LANGS + 1].map((i) =>
+      s.p.installFile(s.src(`m${i}.traineddata`, file(i)))
+    )
+    const [a, b] = (await Promise.all(asked)).map((r) => {
+      if (r.ok || r.error !== 'needs-confirmation') throw new Error('expected a confirmation')
+      return r.token
+    })
+    const last = await s.p.installUntrusted(a)
+    if (!last.ok) throw new Error(`not installed: ${last.error}`)
+    s.validate.mockClear()
+    expect(await s.p.installUntrusted(b)).toEqual({ ok: false, error: 'too-many' })
+    expect(s.validate).not.toHaveBeenCalled()
+    expect(files(s.userDir).filter((f) => f.endsWith('.part'))).toEqual([])
+    expect(Object.keys(s.p.userRecords())).toHaveLength(MAX_USER_LANGS)
+
+    // Full: refused before anything is staged. One already installed is still recognised.
+    expect(await s.p.installFile(s.src('x.traineddata', file(999)))).toEqual({
+      ok: false,
+      error: 'too-many'
+    })
+    expect(files(s.userDir)).toHaveLength(2 * MAX_USER_LANGS)
+    expect(await s.p.installFile(join(s.root, 'm0.traineddata'))).toEqual({
+      ok: true,
+      code: codes[0]
+    })
+
+    // A folder holding more than that (copied from elsewhere): the first ones by code are used.
+    const extra = file(999)
+    writeFileSync(join(s.userDir, 'qtz_zzzz.traineddata'), extra)
+    writeFileSync(
+      join(s.userDir, 'qtz_zzzz.json'),
+      JSON.stringify({ label: 'x', bytes: extra.length, sha256: sha(extra) })
+    )
+    const again = setup({ root: s.root })
+    await again.p.init()
+    expect(Object.keys(again.p.userRecords()).sort()).toEqual([...codes, last.code].sort())
+
+    // Removing one makes room again.
+    await s.p.removeUser(codes[0])
+    expect(await installed(s, 'y.traineddata', file(1000))).toMatch(USER_LANG_RE)
   })
 
   it('without a user directory (1.1.4 behaviour) an unknown file is refused outright', async () => {

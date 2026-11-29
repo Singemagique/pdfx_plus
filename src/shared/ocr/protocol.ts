@@ -884,10 +884,17 @@ const absolutePath: Check<string> = (x, path) => {
  * `{ <lang>: <absolute path to <lang>.traineddata.gz or <lang>.traineddata> }`: only the file the
  * manifest names for that language, never a directory or another name.
  */
+/**
+ * The most languages one `init` / `languages` message may name. One more and the coordinator drops
+ * the whole message (a dropped `init` leaves OCR off), so everything main can ever offer must fit:
+ * the bundled languages, the catalogue and MAX_USER_LANGS (a test checks).
+ */
+export const MAX_TESSDATA_LANGS = 64
+
 const tessdataPaths: Check<Record<string, string>> = (x, path) => {
   if (!isPlainObject(x)) fail(path, 'expected an object')
   const keys = Object.keys(x)
-  if (keys.length > 64) fail(path, 'too many languages')
+  if (keys.length > MAX_TESSDATA_LANGS) fail(path, 'too many languages')
   const out: Record<string, string> = {}
   for (const k of keys) {
     lang(k, `${path}.key`)
@@ -931,7 +938,7 @@ function withUserData<
 const userDataMap: Check<Record<string, UserLangRecord>> = (x, path) => {
   if (!isPlainObject(x)) fail(path, 'expected an object')
   const keys = Object.keys(x)
-  if (keys.length > 64) fail(path, 'too many languages')
+  if (keys.length > MAX_TESSDATA_LANGS) fail(path, 'too many languages')
   const out: Record<string, UserLangRecord> = {}
   for (const k of keys) {
     lang(k, `${path}.key`)

@@ -105,6 +105,8 @@ export type LangInstallError =
    * time. Not a verdict on the file; nothing was installed.
    */
   | 'untested'
+  /** There are MAX_USER_LANGS of the user's own files already. */
+  | 'too-many'
   /** The confirmation came after the staged copy expired (5 minutes) or was discarded. */
   | 'expired'
   | 'unreadable'
@@ -136,6 +138,12 @@ export const langFileName = (code: string): string => `${code}.traineddata.gz`
 
 /** Install from file… refuses anything this size or larger, gzipped or once gunzipped (§3.2.5). */
 export const INSTALL_MAX_BYTES = 100 * 1024 * 1024
+
+/**
+ * How many of their own files a user can have. All of these, the bundled languages and the whole
+ * catalogue must fit in one message to the utility process (protocol.ts MAX_TESSDATA_LANGS).
+ */
+export const MAX_USER_LANGS = 24
 
 /** A staged unverified file waits this long for the user's answer. */
 export const UNTRUSTED_CONFIRM_MS = 5 * 60_000

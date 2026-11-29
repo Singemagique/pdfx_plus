@@ -109,7 +109,7 @@ PDFx can recognize the text in scanned pages and photos, so you can find words i
   (`lang.config`, which some official files have, such as the Chinese, Japanese and Korean ones), so
   its results can differ from other apps'. It tests each file in a separate, short-lived process
   before adding it, keeps it apart from PDFx's own language files, and lists it as **Not
-  verified**, with **Remove**. An administrator can place
+  verified**, with **Remove**. You can add up to 24. An administrator can place
   catalogue files in the app's `resources/ocr/tessdata/` folder; they are checked against the
   built-in hashes, and other files there are ignored.
 - **Engine.** The text-recognition engine is Tesseract 5.5.5 with Leptonica 1.87.0, compiled to

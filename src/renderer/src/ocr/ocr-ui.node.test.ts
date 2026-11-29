@@ -27,6 +27,7 @@ import {
   consentCopy,
   downloadErrorCopy,
   formatSize,
+  INSTALL_TOO_MANY,
   installErrorCopy,
   langName,
   langOption,
@@ -435,6 +436,12 @@ describe('language packs copy (PR9)', () => {
     // In a language's prompt, the refusal names the file that language needs.
     expect(installErrorCopy({ ok: false, error: 'unknown-file' }, ell)).toBe(
       'This file isn’t one of the language files PDFx knows. Greek needs ell.traineddata.gz, from the address above.'
+    )
+    // Full: say so in the language list, but in a prompt that file would be wrong either way.
+    expect(installErrorCopy({ ok: false, error: 'too-many' })).toBe(INSTALL_TOO_MANY)
+    expect(INSTALL_TOO_MANY).toContain('24 language files')
+    expect(installErrorCopy({ ok: false, error: 'too-many' }, ell)).toBe(
+      installErrorCopy({ ok: false, error: 'unknown-file' }, ell)
     )
   })
 

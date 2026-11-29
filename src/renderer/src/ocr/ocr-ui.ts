@@ -7,6 +7,7 @@
 import {
   CJK_SCRIPTS,
   langFileName,
+  MAX_USER_LANGS,
   type LangDownloadError,
   type LangInstallResult,
   type LangPackInfo
@@ -536,6 +537,9 @@ export const INSTALL_UNTESTED =
 /** The badge beside the user's own files, always its own element (never part of the label). */
 export const NOT_VERIFIED = 'Not verified'
 
+/** The user has as many of their own files as PDFx keeps (D6). */
+export const INSTALL_TOO_MANY = `You’ve already added ${MAX_USER_LANGS} language files of your own, which is the most PDFx can use. Remove one under “Your language files” in the language list, then try again.`
+
 /**
  * The "can't verify" confirmation before an unknown language file reaches the engine (D6).
  * Cancel is the default button.
@@ -606,6 +610,8 @@ export function installErrorCopy(
     return `${langName(r.code)} is already included in PDFx; there’s nothing to install.`
   if (r.error === 'invalid-file') return INSTALL_INVALID
   if (r.error === 'untested') return INSTALL_UNTESTED
+  // In a language's download prompt nothing but that language's own file would do anyway.
+  if (r.error === 'too-many' && !forLang) return INSTALL_TOO_MANY
   if (r.error === 'expired')
     return 'That file wasn’t installed because the confirmation took too long. Choose it again with Install from file…'
   const refused =

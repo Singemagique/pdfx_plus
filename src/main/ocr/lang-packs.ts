@@ -51,6 +51,7 @@ import { gunzip } from 'node:zlib'
 
 import {
   INSTALL_MAX_BYTES,
+  MAX_USER_LANGS,
   UNTRUSTED_CONFIRM_MS,
   userLangLabel,
   type LangDownloadError,
@@ -277,7 +278,7 @@ export class LangPacks {
    * The user's own files: stale `.part`s go; each `<code>.json` sidecar whose `<code>.traineddata`
    * still has exactly the recorded size and SHA-256, and still passes the table-of-contents check
    * (no lang.config, an LSTM model), is installed. Anything else is ignored (never deleted: the
-   * user may have put it there).
+   * user may have put it there), and so is everything past the first MAX_USER_LANGS, by code.
    */
   private async scanUsers(): Promise<number> {
     const dir = this.o.userDir
@@ -291,7 +292,8 @@ export class LangPacks {
     for (const n of names)
       if (n.endsWith('.part')) await rm(join(dir, n), { force: true }).catch(() => {})
     let n = 0
-    for (const name of names) {
+    for (const name of names.sort()) {
+      if (this.users.size >= MAX_USER_LANGS) break
       const m = /^(q[a-t][a-z]_[a-z]{4})\.json$/.exec(name)
       if (!m || this.users.has(m[1])) continue
       const code = m[1]
@@ -814,6 +816,7 @@ export class LangPacks {
       const code = this.codeFor(sha)
       // The same file again: already installed under its code.
       if (this.users.get(code)?.sha256 === sha) return { ok: true, code }
+      if (this.users.size >= MAX_USER_LANGS) return { ok: false, error: 'too-many' }
       const label = userLangLabel(basename(path))
       const part = join(dir, `${code}.traineddata.${randomUUID()}.part`)
       let fh: FileHandle | null = null
@@ -879,6 +882,11 @@ export class LangPacks {
       if (!s || !this.o.userDir || !this.o.validate) return { ok: false, error: 'expired' }
       this.staged.delete(token)
       clearTimeout(s.timer)
+      // Checked again: another staged file may have taken the last place since.
+      if (this.users.size >= MAX_USER_LANGS && !this.users.has(s.code)) {
+        await rm(s.part, { force: true }).catch(() => {})
+        return { ok: false, error: 'too-many' }
+      }
       const dir = this.o.userDir
       let verdict: Awaited<ReturnType<ValidateLang>>
       try {
