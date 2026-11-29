@@ -632,6 +632,15 @@ export function installErrorCopy(
   return `${refused} ${hint}`
 }
 
+/**
+ * A file was installed but its language wasn't added to the dialog: it is chosen already, or the
+ * most languages are.
+ */
+export const installedCopy = (code: string, chosen: boolean): string =>
+  chosen
+    ? `${langName(code)} is installed.`
+    : `${langName(code)} is installed. To use it, remove a language, then choose it with “+ Add language”.`
+
 /** The summary row for a page needing languages that aren't installed (§3.8 "Summary popover"). */
 export function needsLanguageCopy(missing: readonly string[]): string {
   if (missing.length === 0) return ISSUE_COPY['needs-language']
