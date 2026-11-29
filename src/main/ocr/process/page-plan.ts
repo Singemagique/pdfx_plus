@@ -67,31 +67,39 @@ export function adaptiveRender(
 }
 
 /**
- * When the first read is already good (char-weighted mean raw confidence ≥ `rawMean`), the adaptive
- * read must score more than `lead` times as much: on noisy or halftoned print a bigger raster often
- * scores a fraction of a percent higher and reads worse.
+ * When the page is noisy (at least `specksPerInk` specks per ink component) and the first read is
+ * already good (char-weighted mean raw confidence ≥ `rawMean`), the adaptive read must score more
+ * than `lead` times as much: on noisy print a bigger raster often scores a fraction of a percent
+ * higher and reads worse. Anywhere else any lead wins, as before: on clean fax print (at most 0.12
+ * specks per ink component) the small leads are real gains.
  *
  * [measured: 6 pt strips and Letter pages with 12 kinds of damage (noise, fax, low resolution, blur,
- * JPEG), up to 3 fonts. Chosen on seeds 1-10: 169 pages got an adaptive read, and any lead keeps 27
- * that read better (by CER) and 24 that read worse; this rule keeps 20 and 0. On 257 reads of unseen
- * seeds (101-120 and 201-210, the Letter pages both split and whole): 47 and 65 before, 25 and 0
- * now, mean recall .97861 to .98087, mean CER .01320 to .01224. The cost is the small true gains it
- * turns down: on unseen seeds the worst preset loses .0001 of recall (fax) or gains .0001 of CER
- * (noisy fax); on the tuning seeds low-resolution noisy print gains .0006 of CER, and of recall
- * .0007. Synthetic pages only.]
+ * JPEG), up to 3 fonts. `rawMean` and `lead` were chosen on seeds 1-10: of 169 pages that got an
+ * adaptive read, any lead keeps 27 that read better (by CER) and 24 that read worse; this rule keeps
+ * 20 and 0. `specksPerInk` came later, after a sweep showed the rule without it cost clean fax pages
+ * .0004 of recall: clean fax has at most 0.12, the noisy presets 0.27 or more, and it changes no
+ * choice on seeds 1-10. On seeds used for neither (301-310 strips, 301-304 Letter pages split and
+ * whole; 168 adaptive reads): any lead keeps 32 better and 31 worse, the rule 16 and 2; mean recall
+ * .97442 to .97659, mean CER .01617 to .01551; clean fax unchanged. The cost is the small true gains
+ * it turns down on print that is both noisy and well read. On those seeds the CER of low-resolution
+ * noisy print rose by .0003 (its recall rose too, by .0014), and the recall of lightly noisy strips
+ * fell by .0002 (their CER fell too, by .0001). Synthetic pages only.]
  */
-export const KEEP_ADAPTIVE = { rawMean: 88, lead: 1.02 } as const
+export const KEEP_ADAPTIVE = { specksPerInk: 0.2, rawMean: 88, lead: 1.02 } as const
 
 /**
  * Keep the adaptive result only when it scores higher (Σ conf × chars, §3.4.5), and clearly higher
- * when the first read is good (KEEP_ADAPTIVE): between two good reads a small lead says nothing.
- * The same rule for split and whole pages: splitting moves a score by ~0.2%, which must not be
- * what decides.
+ * when the page is noisy and its first read good (KEEP_ADAPTIVE): between two good reads of a noisy
+ * page a small lead says nothing. The same rule for split and whole pages: splitting moves a score
+ * by ~0.2%, which must not be what decides there.
  */
 export function keepAdaptive(first: RecognizeOutcome, second: RecognizeOutcome): boolean {
   const score = passScore(first.raw)
-  const good = score >= KEEP_ADAPTIVE.rawMean * charCount(first.raw)
-  return passScore(second.raw) > score * (good ? KEEP_ADAPTIVE.lead : 1)
+  const { specks, ink } = first.stats
+  const clearLead =
+    specks >= KEEP_ADAPTIVE.specksPerInk * ink &&
+    score >= KEEP_ADAPTIVE.rawMean * charCount(first.raw)
+  return passScore(second.raw) > score * (clearLead ? KEEP_ADAPTIVE.lead : 1)
 }
 
 /** The affine from a result's OCR-copy pixels to the overlay frame (pt, bottom-left origin). */

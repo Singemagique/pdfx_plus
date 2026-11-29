@@ -461,8 +461,8 @@ describe.runIf(on('sweep') || on('ab'))('tier 2: sweep and the units A/B', () =>
           // Pages where only one of the two reads RAN the adaptive pass, and pages where they KEPT
           // different passes. Splitting moves a first read's score a little (Times seed 15, noisy:
           // 1,452,864 split, 1,455,213 whole, both recall 0.995), which once decided against an
-          // adaptive read of 1,453,021 (recall 0.966). keepAdaptive now wants a clear lead over a
-          // good first read, split or whole, so a flip here should be rare.
+          // adaptive read of 1,453,021 (recall 0.966). On a noisy page keepAdaptive now wants a
+          // clear lead over a good first read, split or whole, so a flip here should be rare.
           adaptiveFlips: pr.filter((r) => r.units.adaptiveRan !== r.whole.adaptiveRan).length,
           keptFlips: pr.filter((r) => r.units.kept !== r.whole.kept).length
         }

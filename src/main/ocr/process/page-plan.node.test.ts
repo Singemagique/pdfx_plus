@@ -81,8 +81,11 @@ describe('adaptiveRender (§3.4.3)', () => {
 })
 
 describe('keepAdaptive and overlayAffine', () => {
-  const keep = (first: RawOcr, second: RawOcr): boolean =>
-    keepAdaptive(outcomeOf(first), outcomeOf(second))
+  /** A first read of a page with `specks` specks per 1000 ink components (default: noisy). */
+  const keep = (first: RawOcr, second: RawOcr, specks = 1000): boolean => {
+    const a = outcomeOf(first)
+    return keepAdaptive({ ...a, stats: { ...a.stats, specks, ink: 1000 } }, outcomeOf(second))
+  }
 
   it('keeps the adaptive result only when it scores higher (Σ conf × chars)', () => {
     expect(keep(raw(80), raw(90))).toBe(true)
@@ -90,7 +93,7 @@ describe('keepAdaptive and overlayAffine', () => {
     expect(keep(raw(90), raw(90))).toBe(false)
   })
 
-  it('after a good first read, only a clear lead keeps it; after a poor one, any lead', () => {
+  it('on a noisy page, after a good first read only a clear lead keeps it; after a poor one, any lead', () => {
     const { rawMean, lead } = KEEP_ADAPTIVE
     // Good: at the threshold and above. More words at the same confidence count as a lead too.
     for (const conf of [rawMean, 92]) {
@@ -105,6 +108,14 @@ describe('keepAdaptive and overlayAffine', () => {
     // Nothing read at all the first time: any reading wins, and nothing never does.
     expect(keep(raw(0, 0), raw(40, 1))).toBe(true)
     expect(keep(raw(0, 0), raw(0, 0))).toBe(false)
+  })
+
+  it('on a clean page (clean fax print too) any lead keeps it, however good the first read', () => {
+    const { specksPerInk } = KEEP_ADAPTIVE
+    const limit = specksPerInk * 1000
+    for (const specks of [0, 120, limit - 1]) expect(keep(raw(94), raw(94.1), specks)).toBe(true)
+    expect(keep(raw(94), raw(94), 0)).toBe(false)
+    for (const specks of [limit, 270]) expect(keep(raw(94), raw(94.1), specks)).toBe(false)
   })
 
   it('composes the copy → raster map with raster px → overlay pt', () => {
