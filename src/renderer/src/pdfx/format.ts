@@ -1,6 +1,7 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import type { CropBox, Overlay } from '../edit/model'
 import type { IntegrityRecord } from './canonicalize'
+import type { SourceProtection } from './protection'
 
 export { buildPdf, buildPdfx } from './build'
 
@@ -145,6 +146,10 @@ export interface ExportPage {
   bytes: Uint8Array
   sourceKey: string
   pageIndex: number
+  /** The source's protection (PdfSource.protection): the build refuses what it does not allow. */
+  protection?: SourceProtection
+  /** PdfSource.plaintext: copied as it is even when pdf-lib takes it for encrypted (build.ts). */
+  plaintext?: true
 }
 
 export interface ExportDocument {

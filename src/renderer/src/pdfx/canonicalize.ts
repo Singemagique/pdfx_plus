@@ -15,6 +15,16 @@ import { PDFArray, PDFDocument, PDFName, PDFRawStream, PDFStream } from 'pdf-lib
 import { unzlibSync } from 'fflate'
 
 export const CANON_ALG = 'pdfx-canon/1'
+/**
+ * pdfx-canon/1 over the DECRYPTED content of an encrypted (restriction-keeping) .pdfx (build.ts).
+ * The same hash; the tag differs only so that a reader without decryption (PDFx 1.1.4, which
+ * knows only `CANON_ALG`) treats the record as unknown, rather than hashing ciphertext.
+ */
+export const CANON_ALG_ENCRYPTED = 'pdfx-canon/1+decrypt'
+
+/** A record tag this reader can check (`CANON_ALG` or `CANON_ALG_ENCRYPTED`). */
+export const isCanonAlg = (alg: unknown): boolean =>
+  alg === CANON_ALG || alg === CANON_ALG_ENCRYPTED
 const DOMAIN = 'pdfx-canon/1\n'
 const enc = new TextEncoder()
 
@@ -112,6 +122,11 @@ function canonTokens(bytes: Uint8Array, out: number[]): void {
     // number or operator/keyword
     let j = i
     while (j < n && !isWS(bytes[j]) && !isDelim(bytes[j]) && bytes[j] !== 0x25) j++
+    // A delimiter no branch above takes (a stray `)` outside a string: malformed, but pdf.js and
+    // PDFium render such streams) is a one-byte token. Without this the loop made no progress and
+    // pushed ' ' until the array overflowed (RangeError after ~50 s, freezing open and export). No
+    // integrity record can hold such a stream (none ever finished), so no record changes meaning.
+    if (j === i) j = i + 1
     const tok = bytes.subarray(i, j)
     // A number/keyword token is short; guard the spread against a pathological multi-KB token
     // (String.fromCharCode(...huge) throws RangeError). An oversized token is never a number/keyword,
@@ -204,6 +219,10 @@ export async function computeIntegrity(doc: PDFDocument): Promise<IntegrityRecor
 /** Recompute the integrity record over PDF bytes (for the open-side tamper check). */
 export async function integrityOf(bytes: Uint8Array): Promise<IntegrityRecord> {
   const doc = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false })
+  // Encrypted content streams are ciphertext: hashing them proves nothing (and took ~50 s on one,
+  // see canonTokens). Callers treat a throw as "can't decide". An encrypted .pdfx is decrypted when
+  // it is opened (protection.ts), so the open-side check hashes its plaintext.
+  if (doc.isEncrypted) throw new Error('pdfx-canon: the PDF is encrypted')
   return computeIntegrity(doc)
 }
 
@@ -224,7 +243,7 @@ export function compareIntegrity(
   actual: IntegrityRecord,
   record: IntegrityRecord | undefined
 ): IntegrityComparison {
-  if (record?.canonAlg !== CANON_ALG) return { tampered: false, changedPages: [] }
+  if (!record || !isCanonAlg(record.canonAlg)) return { tampered: false, changedPages: [] }
   if (actual.flattenedSha256 === record.flattenedSha256)
     return { tampered: false, changedPages: [] }
   // Past here the whole-doc hash already proves a mismatch → tampered. Localize to pages defensively:

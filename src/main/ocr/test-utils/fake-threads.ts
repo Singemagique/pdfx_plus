@@ -208,6 +208,7 @@ export class FakeRecognizer extends FakeWorker<ToRecognize, FromRecognize> {
   initModule: EngineAssets | null = null
   /** The languages each `add-data` message brought (PR9). */
   readonly addedData: string[][] = []
+  readonly removedData: string[][] = []
   private readyHeld = false
 
   constructor(
@@ -229,6 +230,10 @@ export class FakeRecognizer extends FakeWorker<ToRecognize, FromRecognize> {
     }
     if (msg.type === 'add-data') {
       this.addedData.push(Object.keys(msg.data))
+      return
+    }
+    if (msg.type === 'remove-data') {
+      this.removedData.push([...msg.langs])
       return
     }
     if (msg.type === 'unit') {

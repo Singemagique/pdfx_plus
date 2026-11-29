@@ -188,3 +188,98 @@ describe('the languages message (main → coordinator)', () => {
     expect(() => parseMainToOcr({ languages: {} })).toThrow()
   })
 })
+
+describe("the user's own language files (D6)", () => {
+  const USR = win
+    ? 'C:\\u\\tessdata-user\\qab_cdef.traineddata'
+    : '/u/tessdata-user/qab_cdef.traineddata'
+  const REC = { bytes: 4096, sha256: 'a'.repeat(64) }
+
+  it('load with their record (never the manifest), carry it to threads and into dataHashes', async () => {
+    const seen: Array<[string, unknown]> = []
+    const h = harness()
+    h.deps.loadLanguage = async (lang, _path, user) => {
+      seen.push([lang, user])
+      return { data: sab(16), sha256: user ? user.sha256 : 'r'.repeat(64) }
+    }
+    const c = new Coordinator(h.deps)
+    live.push(c)
+    h.parent.send(INIT)
+    const port = new FakePort()
+    h.parent.send({ port: {} }, [port])
+    await settle()
+    port.send({ open: { src: 's1', bytes: new Uint8Array(64).fill(0x25) } })
+    recognizeIn(port, 'j0', ['eng'], 0)
+    await settle()
+    h.parent.send({ languages: { tessdata: { qab_cdef: USR }, userData: { qab_cdef: REC } } })
+    await settle()
+    expect(seen).toEqual([['qab_cdef', REC]])
+    expect(h.recognizers[0].addedData.flat()).toContain('qab_cdef')
+    recognizeIn(port, 'j1', ['eng', 'qab_cdef'], 1)
+    await settle()
+    const page = results(port).at(-1)!
+    expect(page.status).toBe('ok')
+    expect(page.recognition!.dataHashes).toEqual({ eng: 'e'.repeat(64), qab_cdef: REC.sha256 })
+    expect(page.recognition!.langs).toEqual(['eng', 'qab_cdef'])
+  })
+
+  it('leaving the set removes it: threads drop it and its queued pages end needs-language', async () => {
+    const d = deferred<{ data: SharedArrayBuffer; sha256: string }>()
+    const { h, port } = await start(async () => ({ data: sab(8), sha256: REC.sha256 }))
+    h.parent.send({ languages: { tessdata: { qab_cdef: USR }, userData: { qab_cdef: REC } } })
+    recognizeIn(port, 'j0', ['eng'], 0)
+    await settle()
+    expect(results(port).map((p) => p.status)).toEqual(['ok'])
+    // A check still running when the file is removed is void.
+    h.deps.loadLanguage = () => d.promise
+    h.parent.send({ languages: { tessdata: { rus: RUS } } })
+    await settle()
+    expect(h.recognizers[0].removedData).toEqual([['qab_cdef']])
+    recognizeIn(port, 'j1', ['qab_cdef'], 1)
+    await settle()
+    expect(results(port).at(-1)!.status).toBe('needs-language')
+    h.parent.send({ languages: { tessdata: {} } })
+    await settle()
+    d.resolve({ data: sab(8), sha256: 'r'.repeat(64) })
+    await settle()
+    recognizeIn(port, 'j2', ['rus'], 2)
+    await settle()
+    expect(results(port).at(-1)!.status).toBe('needs-language')
+  })
+
+  it('a large user file lowers recognize concurrency while it is available', async () => {
+    const h = harness({ threads: 4 })
+    h.deps.system = () => ({ totalmem: 8 * 2 ** 30, availableMemory: 4 * 2 ** 30, cpus: 8 })
+    h.deps.loadLanguage = async (_l, _p, user) => ({ data: sab(8), sha256: user!.sha256 })
+    const c = new Coordinator(h.deps)
+    live.push(c)
+    h.parent.send(INIT)
+    await settle()
+    const before = c.snapshot().concurrency
+    const big = { bytes: 90 * 2 ** 20, sha256: 'b'.repeat(64) }
+    h.parent.send({ languages: { tessdata: { qab_cdef: USR }, userData: { qab_cdef: big } } })
+    await settle()
+    expect(c.snapshot().concurrency).toBeLessThan(before)
+    h.parent.send({ languages: { tessdata: {} } })
+    await settle()
+    expect(c.snapshot().concurrency).toBe(before)
+  })
+
+  it('the protocol: a user code needs its record and a raw file; records name user codes only', () => {
+    expect(
+      parseMainToOcr({ languages: { tessdata: { qab_cdef: USR }, userData: { qab_cdef: REC } } })
+    ).toEqual({ languages: { tessdata: { qab_cdef: USR }, userData: { qab_cdef: REC } } })
+    const bad: unknown[] = [
+      { tessdata: { qab_cdef: USR } },
+      {
+        tessdata: { qab_cdef: USR.replace('.traineddata', '.traineddata.gz') },
+        userData: { qab_cdef: REC }
+      },
+      { tessdata: { rus: RUS }, userData: { rus: REC } },
+      { tessdata: {}, userData: { qab_cdef: REC } },
+      { tessdata: { qab_cdef: USR }, userData: { qab_cdef: { bytes: 0, sha256: REC.sha256 } } },
+      { tessdata: { qab_cdef: USR }, userData: { qab_cdef: { bytes: 1, sha256: 'x' } } }
+    ]
+    for (const languages of bad) expect(() => parseMainToOcr({ languages })).toThrow()
+  })
+})

@@ -23,7 +23,7 @@
 import { tripwireCount, tripwireSelfCheck } from './no-network'
 import { parentPort } from 'node:worker_threads'
 import { createTess, type Tess, type TessFactory } from '../../../shared/ocr/engine/tess-core'
-import { gunzipTraineddata, loadGlue } from './engine-node'
+import { gunzipTraineddata, loadGlue, userManifest } from './engine-node'
 import { describeRecognizeError, recognizePageAsync, recognizeRawPass1 } from './recognize-core'
 import type { EngineAssets, FromRecognize, ToRecognize } from './thread-messages'
 import { unitImage, unitParams, validRecipe, validSpan, type UnitSpan } from './unit-plan'
@@ -34,6 +34,7 @@ if (!port) throw new Error('recognize-thread must run in a worker_thread')
 let assets: EngineAssets | null = null
 /** `add-data` that arrived before `init` (the coordinator queues it behind init; belt and braces). */
 const early: Record<string, SharedArrayBuffer> = {}
+const earlyUser: NonNullable<EngineAssets['user']> = {}
 let factory: TessFactory | null = null
 let tess: Tess | null = null
 let tessKey = ''
@@ -114,7 +115,11 @@ async function engineFor(langs: readonly string[]): Promise<Tess> {
   for (const l of langs) {
     const gz = Object.hasOwn(assets.data, l) ? assets.data[l] : undefined
     if (!gz) throw new Error(`language ${l} is not available`)
-    traineddata[l] = gunzipTraineddata(l, new Uint8Array(gz))
+    const user = assets.user && Object.hasOwn(assets.user, l) ? assets.user[l] : undefined
+    // A user's own file: raw only, checked against its record (never the manifest).
+    traineddata[l] = user
+      ? gunzipTraineddata(l, new Uint8Array(gz), userManifest(user))
+      : gunzipTraineddata(l, new Uint8Array(gz))
   }
   tess = await createTess({ factory, wasmModule: assets.module, traineddata }, langs)
   tessKey = key
@@ -124,12 +129,47 @@ async function engineFor(langs: readonly string[]): Promise<Tess> {
 async function handle(msg: ToRecognize): Promise<void> {
   if (msg.type === 'add-data') {
     // Checked by the coordinator; checked again (gz and raw) when an engine is built from it.
-    if (assets) assets = { ...assets, data: { ...assets.data, ...msg.data } }
-    else Object.assign(early, msg.data)
+    if (assets)
+      assets = {
+        ...assets,
+        data: { ...assets.data, ...msg.data },
+        user: { ...assets.user, ...msg.user }
+      }
+    else {
+      Object.assign(early, msg.data)
+      Object.assign(earlyUser, msg.user)
+    }
+    return
+  }
+  if (msg.type === 'remove-data') {
+    for (const l of msg.langs) {
+      delete early[l]
+      delete earlyUser[l]
+    }
+    if (assets) {
+      const data = { ...assets.data }
+      const user = { ...assets.user }
+      for (const l of msg.langs) {
+        delete data[l]
+        delete user[l]
+      }
+      assets = { ...assets, data, user }
+    }
+    // Never the engine of a page waiting for its units: only `eng` pages are split (UNIT_LANGS),
+    // and `eng` is bundled, so it is never removed.
+    if (tess && tess.langs.some((l) => msg.langs.includes(l))) {
+      tess.end()
+      tess = null
+      tessKey = ''
+    }
     return
   }
   if (msg.type === 'init') {
-    assets = { ...msg.engine, data: { ...msg.engine.data, ...early } }
+    assets = {
+      ...msg.engine,
+      data: { ...msg.engine.data, ...early },
+      user: { ...msg.engine.user, ...earlyUser }
+    }
     // SHA-checked here, in the realm that runs it, immediately before the require.
     factory = loadGlue(assets.coreDir)
     post({ type: 'ready', tripwire: tripwireCount(), selfCheckFailed: tripwireSelfCheck().failed })

@@ -357,14 +357,20 @@ export default function App(): React.JSX.Element {
         const r = await copyPageText(f.key, {
           text: find.text,
           supply: ocrSupply,
-          write: (t) => window.api.writeClipboardText(t)
+          write: (t) => window.api.writeClipboardText(t),
+          protectionOf: (key) =>
+            liveDocs
+              .flatMap((d) => d.pages)
+              .find((p) => makePageKey(p.source.id, p.pageIndex) === key)?.source.protection
         })
         flash(
           r.copied
             ? 'Page text copied'
             : r.reason === 'empty'
               ? 'This page has no text to copy'
-              : 'Couldn’t copy the page text'
+              : r.reason === 'protected'
+                ? 'This PDF’s permissions don’t allow copying its text'
+                : 'Couldn’t copy the page text'
         )
       }
     },

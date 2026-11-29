@@ -2443,6 +2443,45 @@ button.ocr-chip:hover {
   font-variant-numeric: tabular-nums;
 }
 
+/* D6: the user's own language files. The badge is its own element (never part of the file's
+   label), so no character in a file name can restyle or reorder it. */
+.ocr-badge-unverified {
+  flex: none;
+  margin: 0 4px;
+  padding: 0 5px;
+  border: 1px solid rgba(255, 196, 0, 0.6);
+  border-radius: 4px;
+  color: var(--ink-soft);
+  font-size: 11px;
+  white-space: nowrap;
+  unicode-bidi: isolate;
+}
+
+.ocr-picker-user {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ocr-picker-user > button[role='option'] {
+  flex: 1;
+  min-width: 0;
+}
+
+.ocr-picker-list .ocr-picker-remove {
+  flex: none;
+  font-size: 12px;
+}
+
+.ocr-untrusted h3 {
+  margin: 0 0 6px;
+  font-size: 14px;
+}
+
+.ocr-untrusted p {
+  margin: 0 0 8px;
+}
+
 /* A chosen language that isn't installed: marked, with its own [Download]. */
 .ocr-lang-chip.ocr-lang-chip-missing {
   background: rgba(255, 196, 0, 0.12);
@@ -2603,4 +2642,8 @@ button.ocr-chip:hover {
 .ocr-redaction-note {
   max-width: 320px;
   white-space: normal;
+}
+
+.ocr-picker-name {
+  unicode-bidi: isolate;
 }

@@ -430,4 +430,20 @@ describe('RecognizeDialog', () => {
     expect(replace).toHaveBeenCalledWith([keys[0]], ['eng'])
     expect(props.onClose).toHaveBeenCalled()
   })
+
+  it('says how many pages of protected PDFs it skips (they are in no count)', async () => {
+    const locked = source('locked')
+    locked.protection = { revision: 3, rawP: -3904 | 0x8, rights: 0x8, readable: true }
+    const withLocked = [...docs, doc('d3', [pageOf(locked, 0), pageOf(locked, 1)])]
+    await open({ docs: withLocked })
+    expect(radios()).toContain('Scanned pages in all documents (4)') // the locked pages are not counted
+    expect(dialog().textContent).toContain(
+      '2 pages of protected PDFs are skipped: their permissions don’t allow adding searchable text.'
+    )
+    // Replace lists pages that have text already: no protected page is among them, nothing said.
+    await open({ docs: withLocked, mode: 'replace' })
+    expect(dialog().textContent).not.toContain('skipped')
+    await open()
+    expect(dialog().textContent).not.toContain('skipped')
+  })
 })

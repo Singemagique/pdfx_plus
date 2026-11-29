@@ -91,7 +91,12 @@ export interface TextQuality {
 }
 
 export interface PageSignals {
-  /** FPDF_GetSecurityHandlerRevision ≠ −1: the source is encrypted (every page `protected`). */
+  /**
+   * FPDF_GetSecurityHandlerRevision ≠ −1: the source is encrypted (every page `protected`). The
+   * renderer sends decrypted bytes of a protected source only when pdfx/protection.ts
+   * `ocrPermitted` allows it, so
+   * this only fires on encrypted bytes that reach the process anyway.
+   */
   encrypted: boolean
   /** Painted non-whitespace chars (render mode ≠ 3/7, not a glyphless OCR font, not generated). */
   visible: number

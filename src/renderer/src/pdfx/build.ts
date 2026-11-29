@@ -25,7 +25,7 @@ import {
   type FlattenResources
 } from './flatten'
 import { serializeMirror, stripRedactedOverlays } from './mirror'
-import { computeIntegrity } from './canonicalize'
+import { CANON_ALG_ENCRYPTED, computeIntegrity } from './canonicalize'
 import type { PackedOcrPage } from '../../../shared/ocr/types'
 import { visibleBox } from '../page-geometry'
 import { OcrFontCache, OcrFontProgram } from './ocr-font'
@@ -56,6 +56,8 @@ import {
 } from './ocr-export'
 import { markOcrDocument, readCatalogLang } from './ocr-marking'
 import { pruneDetached } from './reachable'
+import { assertExportable, canModify, outputRights, ProtectedSourceError } from './protection'
+import { encryptPdf } from './encrypt'
 
 /**
  * The optional edit layer baked into pages on export (PRD §4.4). Overlays are keyed by
@@ -104,6 +106,18 @@ export interface BuildOptions {
    * called when a page needs it. Default: the app's shared instance (pdfium.ts).
    */
   pdfium?: PdfiumModule | (() => Promise<PdfiumModule>)
+  /** Filled in by the build, for the "Saved" flash (useExport). */
+  report?: BuildReport
+}
+
+/** What a build tells its caller besides the bytes. */
+export interface BuildReport {
+  /**
+   * Pages whose source PDFx OCR layer was KEPT although the export excludes recognized text
+   * (`ocrPassthrough: 'drop'`), because their protected source does not allow changes: that layer
+   * is the author's content (see `dropsSourceOcr`).
+   */
+  keptProtectedOcr: number
 }
 
 /**
@@ -113,10 +127,25 @@ export interface BuildOptions {
  * there: one page never carries two layers (§3.7.6). The new result counts before the crop rule,
  * so a result whose words all lie outside the edit crop still supersedes the old layer.
  */
-function dropsSourceOcr(edits: EditLayer | undefined, key: string): boolean {
+function dropsSourceOcr(
+  edits: EditLayer | undefined,
+  key: string,
+  page?: Pick<ExportPage, 'protection'>
+): boolean {
   if (!edits) return false
-  return edits.ocrPassthrough === 'drop' || !!edits.ocrSelect?.has(key) || !!ocrPageFor(edits, key)
+  if (edits.ocrSelect?.has(key) || ocrPageFor(edits, key)) return true
+  // "Exclude recognized text" removes PDFx's own machine text, except from a page of a protected
+  // source that does not allow changes: there the layer is the author's content, kept as it is
+  // (and the build reports it: `BuildReport.keptProtectedOcr`).
+  return edits.ocrPassthrough === 'drop' && canModify(page?.protection)
 }
+
+/**
+ * Whether a page kept its source layer only because its protected source does not allow changes
+ * (`dropsSourceOcr`), for `BuildReport`.
+ */
+const keptForProtection = (edits: EditLayer | undefined, page: ExportPage): boolean =>
+  edits?.ocrPassthrough === 'drop' && !canModify(page.protection)
 
 /**
  * The OCR layer state of ONE output document: one font PER BAKED PAGE sharing one font program
@@ -448,10 +477,15 @@ async function bakePage(
   exportPage: ExportPage,
   edits: EditLayer | undefined,
   res: FlattenResources | undefined,
-  ocr: { bake: OcrBake; ordinal: number }
+  ocr: { bake: OcrBake; ordinal: number; report?: BuildReport }
 ): Promise<void> {
   if (!edits) return void passExistingOcr(page, false, ocr.bake)
   const key = makePageKey(exportPage.sourceKey, exportPage.pageIndex)
+  const drop = dropsSourceOcr(edits, key, exportPage)
+  // The gate refused this already (protection.ts: a Replace / Remove or a new layer needs
+  // "modify"); never rewrite a page its source does not allow changing.
+  if (drop && !canModify(exportPage.protection))
+    throw new ProtectedSourceError('a protected page cannot lose its recognized text')
   // The source page's intrinsic /Rotate and its original (pre-crop) unrotated view box. Both are
   // captured up front because the editor's overlay/crop coordinates live in pdf.js's
   // rotation-baked "visual" space, which we reconcile with pdf-lib's unrotated space below.
@@ -499,7 +533,9 @@ async function bakePage(
   // Remove choice or a new result (`dropsSourceOcr`). (A kept one's words are not re-filtered by
   // the edit crop: like the page's other native text and the scan pixels outside the CropBox, it
   // is source content the export keeps.)
-  passExistingOcr(page, dropsSourceOcr(edits, key), ocr.bake)
+  const kept = passExistingOcr(page, drop, ocr.bake)
+  if (kept.length && ocr.report && keptForProtection(edits, exportPage))
+    ocr.report.keptProtectedOcr++
   await withPageSpace(
     page,
     intrinsic,
@@ -559,7 +595,7 @@ async function copyExportPages(
     const page = pages[slot]
     if (sources.has(page.sourceKey)) continue
     try {
-      sources.set(page.sourceKey, await PDFDocument.load(page.bytes, { ignoreEncryption: true }))
+      sources.set(page.sourceKey, await loadPlain(page.bytes, page.plaintext && !page.protection))
     } catch (e) {
       throw pageError(slot + 1, page, e)
     }
@@ -607,6 +643,31 @@ async function copyExportPages(
   return { copied, sources }
 }
 
+/**
+ * A source document for copying, never an encrypted one. pdf-lib cannot decrypt: with
+ * `ignoreEncryption` it used to load the still-encrypted streams and copyPages wrote them into the
+ * unencrypted output (pages with no readable content). Encrypted sources are decrypted when they
+ * are opened (protection.ts), so bytes that are still encrypted here are refused, never copied.
+ *
+ * Except a `plaintext` source (PdfSource.plaintext): pdf.js decrypts nothing in it, because only an
+ * OLDER trailer says /Encrypt (an update appended by a "remove security" tool), and pdf-lib's
+ * sticky trailer is all that calls it encrypted. Its bytes are what the viewer shows, so it is
+ * copied as it is, as 1.1.4 did.
+ */
+async function loadPlain(bytes: Uint8Array, plaintext?: boolean): Promise<PDFDocument> {
+  try {
+    return await PDFDocument.load(bytes)
+  } catch (e) {
+    // pdf-lib's EncryptedPDFError (thrown before the catalog is read, so for every layout). Its
+    // ES5 build breaks `instanceof` on Error subclasses, hence the message.
+    if (e instanceof Error && /is encrypted/.test(e.message)) {
+      if (plaintext) return await PDFDocument.load(bytes, { ignoreEncryption: true })
+      throw new ProtectedSourceError('the source PDF is still encrypted, so it cannot be exported')
+    }
+    throw e
+  }
+}
+
 /** Which export pages lose their source OCR layer, and where PDFium comes from (BuildOptions). */
 interface MergedOcrStrip {
   drops: (page: ExportPage) => boolean
@@ -620,7 +681,7 @@ function mergedOcrStrip(
 ): MergedOcrStrip | undefined {
   if (!edits) return undefined
   return {
-    drops: (p) => dropsSourceOcr(edits, makePageKey(p.sourceKey, p.pageIndex)),
+    drops: (p) => dropsSourceOcr(edits, makePageKey(p.sourceKey, p.pageIndex), p),
     pdfium: opts?.pdfium ?? getPdfium
   }
 }
@@ -655,7 +716,10 @@ async function stripMergedOcr(
     try {
       const pdfium = typeof strip.pdfium === 'function' ? await strip.pdfium() : strip.pdfium
       const { bytes } = stripOcrText(pdfium, pages[slot].bytes, merged)
-      sources.set(sourceKey, await PDFDocument.load(bytes, { ignoreEncryption: true }))
+      sources.set(
+        sourceKey,
+        await loadPlain(bytes, pages[slot].plaintext && !pages[slot].protection)
+      )
     } catch (e) {
       throw pageError(slot + 1, pages[slot], e)
     }
@@ -693,8 +757,11 @@ function isolateMutableContainers(page: PDFPage): void {
 export async function buildPdf(
   pages: ExportPage[],
   edits?: EditLayer,
-  opts?: { stripSignatureFields?: boolean } & BuildOptions
+  opts?: { stripSignatureFields?: boolean; requireUnrestricted?: boolean } & BuildOptions
 ): Promise<Uint8Array> {
+  // The hooks refuse first, naming the document (useExport, protection.ts `exportRefusal`). The
+  // Sign path asks for an output that keeps no restriction (`requireUnrestricted`).
+  assertExportable(pages, edits, opts?.requireUnrestricted ? 'sign' : 'pdf')
   const output = await PDFDocument.create()
   const res = edits ? createFlattenResources(output, edits.attachments) : undefined
   // One OCR font per baked page of THIS output document (a zip builds one document per entry): its
@@ -711,20 +778,31 @@ export async function buildPdf(
       // Before signing, strip empty/leftover signature fields so the signed PDF has only our
       // signature — not a dangling "sign here" field Adobe would offer to sign.
       if (opts?.stripSignatureFields) removeSignatureWidgets(page)
-      await bakePage(page, pages[i], edits, res, { bake, ordinal: i })
+      await bakePage(page, pages[i], edits, res, { bake, ordinal: i, report: opts?.report })
     } catch (e) {
       throw pageError(i + 1, pages[i], e)
     }
   }
   finishOcr(output, bake, pages.length, sources.values(), `PDFX ${PDFX_VERSION}`)
   pruneDetached(output)
+  return saveKeeping(output, outputRights(pages))
+}
+
+/**
+ * Save `output`, re-encrypted with `rights` when its protected sources restrict anything
+ * (protection.ts `outputRights`; null: written plain). Encrypting the SAVED bytes means no pdf-lib
+ * embedder can write plaintext after it.
+ */
+async function saveKeeping(output: PDFDocument, rights: number | null): Promise<Uint8Array> {
+  let bytes: Uint8Array
   try {
-    return await output.save()
+    bytes = await output.save()
   } catch (e) {
     throw new Error(
       `Export failed while writing the combined PDF: ${e instanceof Error ? e.message : String(e)}`
     )
   }
+  return rights === null ? bytes : encryptPdf(bytes, rights)
 }
 
 export async function buildPdfx(
@@ -733,6 +811,8 @@ export async function buildPdfx(
   edits?: EditLayer,
   opts?: BuildOptions
 ): Promise<Uint8Array> {
+  const ordered = documents.flatMap((doc) => doc.pages)
+  assertExportable(ordered, edits, 'pdfx')
   const output = await PDFDocument.create()
   const manifest: PdfxManifest = { pdfx: PDFX_VERSION, title, documents: [] }
 
@@ -741,7 +821,6 @@ export async function buildPdfx(
   // copy (any viewer sees the annotations there). Pages are copied across ALL documents at once so
   // an image shared between documents of the same source is also stored once; failures name the
   // page by its ordinal across documents, as buildPdf does.
-  const ordered = documents.flatMap((doc) => doc.pages)
   const { copied, sources } = await copyExportPages(output, ordered, mergedOcrStrip(edits, opts))
   for (const page of copied) output.addPage(page)
 
@@ -765,7 +844,12 @@ export async function buildPdfx(
     const page = copied[i]
     try {
       if (ocrPage) isolateMutableContainers(page)
-      const kept = passExistingOcr(page, dropsSourceOcr(edits, key), bake)
+      const drop = dropsSourceOcr(edits, key, ordered[i])
+      if (drop && !canModify(ordered[i].protection))
+        throw new ProtectedSourceError('a protected page cannot lose its recognized text')
+      const kept = passExistingOcr(page, drop, bake)
+      if (kept.length && opts?.report && keptForProtection(edits, ordered[i]))
+        opts.report.keptProtectedOcr++
       if (kept.length) {
         const { sourceKey, pageIndex, bytes } = ordered[i]
         let records = sourceRecords.get(sourceKey)
@@ -820,8 +904,14 @@ export async function buildPdfx(
   // pdfx-canon/1 tamper record over the assembled page content, computed BEFORE the manifest is
   // attached so the manifest itself is excluded from the hash (PRD §4.6). Best-effort: the record is
   // advisory, so a compute failure on an odd source skips it rather than failing the whole export.
+  // The rights the output keeps (null: written plain). An encrypted .pdfx tags its record
+  // `pdfx-canon/1+decrypt`: the hash is over the decrypted content, which 1.1.5 reads (it decrypts
+  // at open, source.ts), while a reader that knows only pdfx-canon/1 (1.1.4) skips an unknown tag
+  // instead of hashing ciphertext (~50 s, then a false "tampered").
+  const rights = outputRights(ordered)
   try {
     manifest.integrity = await computeIntegrity(output)
+    if (rights !== null) manifest.integrity.canonAlg = CANON_ALG_ENCRYPTED
   } catch (e) {
     console.warn('pdfx: integrity record skipped', e)
   }
@@ -835,12 +925,5 @@ export async function buildPdfx(
 
   output.setTitle(title)
   output.setKeywords(['PDFX'])
-
-  try {
-    return await output.save()
-  } catch (e) {
-    throw new Error(
-      `Export failed while writing the combined PDF: ${e instanceof Error ? e.message : String(e)}`
-    )
-  }
+  return saveKeeping(output, rights)
 }

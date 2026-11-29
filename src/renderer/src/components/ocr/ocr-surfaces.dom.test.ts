@@ -591,7 +591,7 @@ describe('finished: toasts and summary rows', () => {
     expect(store.getPageState(keys[0])?.skip).toBe('protected')
     await click(chip())
     const text = q('.ocr-summary')!.textContent!
-    expect(text).toContain('This PDF is protected; PDFx can’t add searchable text to it.')
+    expect(text).toContain('This PDF’s permissions don’t allow adding searchable text.')
     expect(text).toContain('This page is too large for text recognition.')
   })
 })

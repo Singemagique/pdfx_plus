@@ -18,7 +18,7 @@
 //   ab         the units A/B (1.1.5, unit-plan.ts): the dense presets × seeds × fonts through the
 //              whole pipeline twice, split and on the 1.1.4 path (`noUnits`), scored against the
 //              ground truth: means per preset for both, whether the adaptive pass ran and was kept
-//              under each, the units per pass, and the calibration error (ECE, TESS_CORE7) of the
+//              under each, the units per pass, and the calibration error (ECE, TESS_CALIBRATION) of the
 //              split pages' word confidences against the same pages read whole. Reported.
 //   units-memory  one-page jobs (the case where every other thread is free to help), of
 //              smallprint6pt-letter and of its fax variant (whose adaptive pass is ~17 MP), through
@@ -68,7 +68,7 @@ import {
   type SynthGt
 } from '../../../shared/ocr/test-utils/synth'
 import { bundleEntry, type Bundled } from '../test-utils/bundle'
-import { TESS_CORE7, calibrate } from '../../../shared/ocr/calibration'
+import { TESS_CALIBRATION, calibrate } from '../../../shared/ocr/calibration'
 import { expectedCalibrationError, type LabelledConf } from '../../../shared/ocr/calibration-fit'
 import { iou } from '../../../shared/ocr/test-utils/metrics'
 import { emBox } from '../../../shared/ocr/test-utils/ocr-eval'
@@ -431,7 +431,7 @@ describe.runIf(on('sweep') || on('ab'))('tier 2: sweep and the units A/B', () =>
             adaptiveKept: s.filter((x) => x.kept === 'adaptive').length,
             ece: samples.length
               ? round(
-                  expectedCalibrationError(samples, (c) => calibrate(TESS_CORE7, c)!),
+                  expectedCalibrationError(samples, (c) => calibrate(TESS_CALIBRATION, c)!),
                   5
                 )
               : null,

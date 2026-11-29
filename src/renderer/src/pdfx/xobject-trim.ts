@@ -192,7 +192,9 @@ function scanDocument(doc: PDFDocument): DrawScan {
  * dictionary (see the header). Returns their refs, for reachable.ts `deleteUnreachable`.
  */
 export function trimXObjects(doc: PDFDocument): PDFRef[] {
-  if (doc.isEncrypted) return []
+  // Unreachable (sources are decrypted when opened, protection.ts): an encrypted document's streams
+  // cannot be scanned, so nothing could be proved unpainted.
+  if (doc.isEncrypted) throw new Error('xobject trim: the PDF is still encrypted')
   const ctx = doc.context
   const scan = scanDocument(doc)
   const unlinked: PDFRef[] = []

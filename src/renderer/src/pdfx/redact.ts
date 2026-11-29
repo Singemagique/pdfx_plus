@@ -88,6 +88,13 @@ export interface PdfiumModule {
   FPDF_ClosePage(page: number): void
   FPDF_CloseDocument(doc: number): void
   FPDF_SaveAsCopy(doc: number, fileWrite: number, flags: number): boolean
+  /** -1 when the document has no security handler (not encrypted). */
+  FPDF_GetSecurityHandlerRevision(doc: number): number
+  /** /P exactly, whatever password opened the document (protection.ts). */
+  FPDF_GetDocUserPermissions(doc: number): number
+  FPDF_GetPageCount(doc: number): number
+  /** Why the last FPDF_LoadMemDocument failed (4: a password is needed). */
+  FPDF_GetLastError(): number
   FPDFPage_CountObjects(page: number): number
   FPDFPage_GetObject(page: number, index: number): number
   FPDFPage_RemoveObject(page: number, obj: number): boolean
@@ -783,8 +790,16 @@ function redactPage(
   return { removed, pixels }
 }
 
-/** Serialize the modified document to bytes via FPDF_SaveAsCopy + an FPDF_FILEWRITE callback. */
-function saveDocument(pdfium: PdfiumModule, doc: number): Uint8Array {
+/**
+ * Serialize the document to bytes via FPDF_SaveAsCopy + an FPDF_FILEWRITE callback. `flags`:
+ * FPDF_NO_INCREMENTAL (a full rewrite, which keeps an encrypted document encrypted), or
+ * protection.ts's FPDF_REMOVE_SECURITY (3: the rewrite without its security handler).
+ */
+export function saveDocument(
+  pdfium: PdfiumModule,
+  doc: number,
+  flags: number = FPDF_NO_INCREMENTAL
+): Uint8Array {
   const rt = pdfium.pdfium
   const { malloc, free } = rt.wasmExports
   const chunks: Uint8Array[] = []
@@ -797,7 +812,7 @@ function saveDocument(pdfium: PdfiumModule, doc: number): Uint8Array {
   try {
     rt.setValue(fileWrite, 1, 'i32')
     rt.setValue(fileWrite + 4, writeBlock, 'i32')
-    if (!pdfium.FPDF_SaveAsCopy(doc, fileWrite, FPDF_NO_INCREMENTAL)) {
+    if (!pdfium.FPDF_SaveAsCopy(doc, fileWrite, flags)) {
       throw new Error('redact: FPDF_SaveAsCopy failed')
     }
   } finally {

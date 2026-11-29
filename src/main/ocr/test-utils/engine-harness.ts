@@ -1,5 +1,6 @@
-// Test-only: the REAL Tesseract engine from node_modules (the same bytes electron-builder copies to
-// resources/ocr, checked against the manifest) inside the REAL recognize thread, bundled the way
+// Test-only: the REAL Tesseract engine (the core from vendor/tesseract-core, the data from
+// node_modules: the same bytes electron-builder copies to resources/ocr, checked against the
+// manifest) inside the REAL recognize thread, bundled the way
 // `?modulePath` bundles it, so tier-1 tests run the production loader, glue, data checks, pass plan
 // and hOCR parse with the thread's own network tripwire installed. A page that splits a pass into
 // units (unit-plan.ts) gets them read back on its OWN thread, in order, through the real
@@ -23,7 +24,7 @@ import { PDFIUM_WASM_PATH } from './pdfium-node'
 
 export const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url))
 
-/** The engine paths main would pass in dev: node_modules, exactly the extraResources sources. */
+/** The engine paths main would pass in dev: exactly the extraResources sources. */
 export function nodeModulesEnginePaths(): OcrPaths {
   return {
     pdfiumWasm: PDFIUM_WASM_PATH,
@@ -56,6 +57,8 @@ export interface EngineThread {
     returnHocr?: boolean,
     extra?: RecognizeExtra
   ): Promise<RecognizeReply>
+  /** Post a message that has no answer (add-data, remove-data); handled before later pages. */
+  send(msg: Extract<ToRecognize, { type: 'add-data' | 'remove-data' }>): void
   /** The thread's tripwire counter as of its last message. */
   readonly tripwire: number
   /** Bytes the thread wrote to its real stdout and stderr. */
@@ -83,7 +86,7 @@ export function disposeBundles(): void {
   bundled = null
 }
 
-/** Start one real recognize thread with the node_modules engine. */
+/** Start one real recognize thread with the repo's engine (`nodeModulesEnginePaths`). */
 export async function startEngineThread(engine?: LoadedEngine): Promise<EngineThread> {
   const loaded = engine ?? (await loadEngine(nodeModulesEnginePaths()))
   const b = await recognizeBundle()
@@ -182,6 +185,9 @@ export async function startEngineThread(engine?: LoadedEngine): Promise<EngineTh
     },
     get tripwire() {
       return tripwire
+    },
+    send(msg) {
+      worker.postMessage(msg)
     },
     recognize(img, dpi, langs, returnHocr = false, extra = {}) {
       if (failed) return Promise.reject(failed)

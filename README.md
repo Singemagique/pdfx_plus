@@ -37,6 +37,20 @@ Drag and drop `.pdf` or `.pdfx` files anywhere in the window. Each document rend
 
 Beyond bundling, PDFx is a full editor: page transforms (rotate/crop), PNG stamps, annotations (text, ink, highlight, shapes), AcroForm form filling, **true** content redaction, and digital signatures — visual/ink plus cryptographic **PAdES** (baseline B-B through long-term **B-LT/B-LTA**) from a `.p12`/PFX file, a PKCS#11 smart card, or the Windows certificate store. Edits flatten into the PDF so any viewer sees them, and are mirrored in a backward-compatible manifest so a `.pdfx` reopens fully editable.
 
+**Protected PDFs.** A PDF whose author restricted what readers may do (an owner password: no
+printing, no copying text, no changes) opens without a password, as in any viewer, and PDFx says
+what its permissions allow when it opens, or when its pages are added, pasted or dropped into
+another document. Exports keep those restrictions: the saved PDF, ZIP entry or .pdfx is encrypted
+again with the same permissions, and the "Saved" message lists them. What the permissions don't
+allow is refused with a message that names the document and, when the protected pages sit in
+another document, which pages come from which protected file: changing the pages (annotations,
+crop, redaction) needs the "changes" permission, and copying pages into a new PDF needs "assemble
+pages" or "changes". Such a document can't be signed yet, and a .pdfx can't mix it with documents
+that are restricted differently (save it on its own, or export as PDF or ZIP). Copy Page Text needs
+the "copying text" permission; Find still searches the text. Text recognition works on a protected
+PDF when its permissions allow changes and copying text; otherwise its pages are left out, and the
+Recognize Text dialog says how many. PDFs that need a password to open are not supported yet.
+
 See [SPEC.md](SPEC.md) for the format. It is short: the entire trick is one embedded JSON manifest.
 
 ## Text recognition (OCR)
@@ -85,8 +99,8 @@ PDFx can recognize the text in scanned pages and photos, so you can find words i
   pixels, which are blanked in a lossless copy of the image. Colour and greyscale JPEG scans and
   photos, including photos imported into PDFx, usually lose the whole image and its recognized
   text instead, because a lossless copy of a JPEG is more than twice its size. Images in CMYK or
-  with a colour profile, transparency or JPEG 2000 compression, images drawn tilted on the page,
-  very large images and images in encrypted PDFs are always removed whole. Either way nothing under
+  with a colour profile, transparency or JPEG 2000 compression, images drawn tilted on the page
+  and very large images are always removed whole. Either way nothing under
   the box survives, and the note next to the Redact tool says so when the whole image goes.
   Redacting a page of a PDF that
   PDFx already made searchable removes that page's recognized text; run Recognize Text again to
@@ -101,9 +115,20 @@ PDFx can recognize the text in scanned pages and photos, so you can find words i
   `@tesseract.js-data` packages). The file is checked against a size and SHA-256 hash built into
   the app, then stored on this computer and used offline after that. **Install from file…** (in
   the picker, and offered when a download can't finish) installs a `.traineddata` or
-  `.traineddata.gz` file under 100 MB only if it is exactly one of those catalogue files, checked
-  against the same built-in hashes; any other file is refused. An administrator can place the same
-  files in the app's `resources/ocr/tessdata/` folder; they are checked the same way.
+  `.traineddata.gz` file under 100 MB: one of those catalogue files is recognised by the same
+  built-in hashes. **Your own language files** (any other Tesseract LSTM model, for example from
+  `tessdata_best` or `tessdata_fast`) can be installed from the language picker too, after a
+  warning that PDFx can't verify them: only use files from sources you trust. PDFx refuses files
+  that aren't Tesseract LSTM models, and leaves out any engine settings built into a file
+  (`lang.config`, which some official files have, such as the Chinese, Japanese and Korean ones), so
+  its results can differ from other apps'. It tests each file in a separate, short-lived process
+  before adding it, keeps it apart from PDFx's own language files, and lists it as **Not
+  verified**, with **Remove**. You can add up to 24. An administrator can place
+  catalogue files in the app's `resources/ocr/tessdata/` folder; they are checked against the
+  built-in hashes, and other files there are ignored.
+- **Engine.** The text-recognition engine is Tesseract 5.5.5 with Leptonica 1.87.0, compiled to
+  WebAssembly by PDFx from the upstream sources, reproducibly (see
+  [`build/ocr-core/README.md`](build/ocr-core/README.md)).
 - **Licences.** The engine, the libraries linked into it and the language data have their own
   licences. Their texts ship with the app in `resources/licenses/` (Windows:
   `<install folder>\resources\licenses\`; macOS: `PDFx.app/Contents/Resources/licenses/`; Linux

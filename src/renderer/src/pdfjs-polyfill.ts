@@ -23,3 +23,33 @@ if (typeof proto.getOrInsert !== 'function') {
     return this.get(key)
   }
 }
+
+// pdf.js 5.x's modern build also calls Math.sumPrecise (TC39 "Math.sumPrecise"), which Electron
+// 38's Chromium does not implement either (the legacy build bundles core-js for it). It is in the
+// AES-256 (security handler revision 6) password check, so without it EVERY AES-256 encrypted PDF
+// failed to open ("UnknownErrorException: Math.sumPrecise is not a function") [measured: Electron
+// run of an owner-password R6 file], and in TrueType font rebuilding and form-field text widths.
+// Neumaier-compensated: exact for the integer sums the password check does, and as close as pdf.js
+// needs for widths (a correctly rounded sum is not required there).
+const math = Math as unknown as { sumPrecise?: (items: Iterable<number>) => number }
+
+if (typeof math.sumPrecise !== 'function') {
+  math.sumPrecise = function (items: Iterable<number>): number {
+    let sum = 0
+    let compensation = 0
+    let any = false
+    for (const x of items) {
+      if (typeof x !== 'number') throw new TypeError('Math.sumPrecise: items must be numbers')
+      any = true
+      const t = sum + x
+      compensation += Math.abs(sum) >= Math.abs(x) ? sum - t + x : x - t + sum
+      sum = t
+    }
+    if (!any) return -0
+    // An infinity or NaN: the plain sum already has the specified result (NaN for +∞ + −∞).
+    return Number.isFinite(sum) ? sum + compensation : sum
+  }
+}
+
+// A module (for the dynamic import in its test); it exports nothing.
+export {}

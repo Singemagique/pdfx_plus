@@ -10,7 +10,7 @@
 
 import type { CalibrationTable } from '../../../shared/ocr/engine/types'
 import type { Orientation } from '../../../shared/ocr/preprocess/orientation'
-import type { PageReason } from '../../../shared/ocr/protocol'
+import type { PageReason, UserLangRecord } from '../../../shared/ocr/protocol'
 import type { TriagePage } from '../../../shared/ocr/triage'
 import type { RecognizeOutcome, ReuseHint } from './recognize-core'
 import type { UnitRecipe, UnitSpan } from './unit-plan'
@@ -97,6 +97,11 @@ export interface EngineAssets {
   module: WebAssembly.Module
   coreDir: string
   data: Record<string, SharedArrayBuffer>
+  /**
+   * The user's own language files among `data` (D6): the record each is checked against in the
+   * thread instead of the manifest. Absent = none.
+   */
+  user?: Record<string, UserLangRecord>
 }
 
 export type ToRecognize =
@@ -105,7 +110,16 @@ export type ToRecognize =
    * More verified languages for a live thread (PR9: a download or Install from file… finished).
    * Merged into its assets; an engine is only ever built for the languages a page asks for.
    */
-  | { type: 'add-data'; data: Record<string, SharedArrayBuffer> }
+  | {
+      type: 'add-data'
+      data: Record<string, SharedArrayBuffer>
+      user?: Record<string, UserLangRecord>
+    }
+  /**
+   * Languages main no longer offers (the user removed their own file): dropped from the assets,
+   * and an engine built with one is ended.
+   */
+  | { type: 'remove-data'; langs: string[] }
   | {
       type: 'recognize'
       taskId: number
@@ -126,7 +140,7 @@ export type ToRecognize =
       editRotation?: Orientation
       /**
        * Tests only (the calibration run): the table the pipeline's own gates (Retry A) read, so a
-       * refit is not fed by the table it replaces. Default: the shipped TESS_CORE7.
+       * refit is not fed by the table it replaces. Default: the shipped TESS_CALIBRATION.
        */
       calibration?: CalibrationTable
       /** Tests only: pass 1 on the bitmap as given, no preprocessing (the PR5 replay cache). */

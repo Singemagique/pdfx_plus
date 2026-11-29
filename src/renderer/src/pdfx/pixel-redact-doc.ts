@@ -168,7 +168,8 @@ function pageImages(
 
 /**
  * pageIndex → the image XObjects of each of `pageIndices` in the source `bytes`, with their plans.
- * Empty (whole-image removal everywhere) when the file is encrypted or pdf-lib cannot read it.
+ * Empty (whole-image removal everywhere) when pdf-lib cannot read it; throws on a file that is still
+ * encrypted (never redacted: protection.ts).
  */
 export async function imageCandidates(
   bytes: Uint8Array,
@@ -181,8 +182,9 @@ export async function imageCandidates(
   } catch {
     return out
   }
-  // Encrypted: pdf-lib holds the encrypted stream bytes, which PDFium's never match anyway.
-  if (doc.isEncrypted) return out
+  // Unreachable: encrypted sources are decrypted when opened (protection.ts). pdf-lib would hold
+  // the encrypted stream bytes, which never match PDFium's: refuse rather than plan on them.
+  if (doc.isEncrypted) throw new Error('pixel redaction: the source PDF is still encrypted')
   const ctx = doc.context
   const pages = doc.getPages()
   for (const i of pageIndices) {

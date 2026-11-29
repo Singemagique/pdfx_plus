@@ -31,7 +31,7 @@
 // layout. Retry B (PSM 11) and the PSM 6 band reads are never split. The split depends only on
 // the page, so the result does not depend on the driver.
 
-import { calibrate, TESS_CORE7, thresholdsFor } from '../../../shared/ocr/calibration'
+import { calibrate, TESS_CALIBRATION, thresholdsFor } from '../../../shared/ocr/calibration'
 import type { CalibrationTable, GrayImage, RawOcr } from '../../../shared/ocr/engine/types'
 import {
   TessError,
@@ -419,7 +419,7 @@ export interface RecognizePageOptions {
   /** The adaptive second call: reuse the first call's geometry and recipe. */
   reuse?: ReuseHint
   /**
-   * The table Retry A's gate reads (default TESS_CORE7). The calibration run passes a fixed one,
+   * The table Retry A's gate reads (default TESS_CALIBRATION). The calibration run passes a fixed one,
    * so the fit does not depend on the table it replaces (calibrate.ocr.test.ts).
    */
   calibration?: CalibrationTable
@@ -490,7 +490,7 @@ function* pageSteps(
   opts: RecognizePageOptions = {}
 ): Steps<RecognizeOutcome> {
   const now = opts.now ?? (() => performance.now())
-  const table = opts.calibration ?? TESS_CORE7
+  const table = opts.calibration ?? TESS_CALIBRATION
   const hocrs: string[] = []
   const records: RecognitionRecord[] = []
   const passes: PassSummary[] = []
