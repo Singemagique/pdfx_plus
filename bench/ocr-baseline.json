@@ -1,6 +1,6 @@
 {
   "note": "Tier-1 OCR accuracy baseline (DESIGN.md §3.9.3), measured by `yarn ocr:record` with PDFX_OCR_WRITE_BASELINE=1; ratchet by hand. Fractions, not percent.",
-  "engineId": "tess-lstm/5.5.5-pdfx.1/simd",
+  "engineId": "tess-lstm/5.5.5-pdfx.2/simd",
   "presets": {
     "clean300": {
       "cer": 0,
