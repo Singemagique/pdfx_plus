@@ -281,7 +281,7 @@ export type ThermalState = 'unknown' | 'nominal' | 'fair' | 'serious' | 'critica
 export interface OcrHostLimits {
   onBattery: boolean
   thermal: ThermalState
-  /** CPU speed limit in percent (100 = unthrottled). */
+  /** CPU speed limit in percent (100 = unthrottled; always 100 on Windows: power-limits.ts). */
   speedLimit: number
   /** Session-wide concurrency divisor: doubles on every `oom` / `memory-eviction` exit (§3.3.2). */
   divisor: number
@@ -348,6 +348,11 @@ export interface Heartbeat {
   pending: number
   /** Effective recognize concurrency. */
   concurrency: number
+  /**
+   * Units of split pages read since the process started (1.1.5): by the page's own thread, and by
+   * helpers. Counts only; the self-test checks them.
+   */
+  units: { own: number; helpers: number }
 }
 
 /** The `require('electron').net` members the coordinator's tripwire replaced (§3.0 #3). */
@@ -920,7 +925,8 @@ const ocrToMain = message<OcrToMain>(
       rss: count,
       threads: object<{ raster: number; recognize: number }>({ raster: count, recognize: count }),
       pending: count,
-      concurrency: count
+      concurrency: count,
+      units: object<{ own: number; helpers: number }>({ own: count, helpers: count })
     }),
     fatal: object<{ code: OcrErrorCode; message: string }>({
       code: oneOf(OCR_ERROR_CODES),

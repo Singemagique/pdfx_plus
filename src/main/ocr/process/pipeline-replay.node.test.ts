@@ -22,7 +22,7 @@ import {
 } from '../test-utils/pipeline-cache'
 
 /** Dense tier-1 pages recorded both split and whole (pipeline.ocr.test.ts `-whole` specs). */
-const UNIT_AB = ['smallprint6pt-letter', 'twocol-letter7', 'rules-letter7']
+const UNIT_AB = ['smallprint6pt-letter', 'twocol-letter7', 'changebar-letter6', 'rules-letter7']
 
 const REPLAYED = [
   'clean300',
@@ -47,8 +47,17 @@ const REPLAYED = [
   ...UNIT_AB.flatMap((id) => [id, `${id}-whole`])
 ]
 
-/** Replay one recorded page through the harness. */
-async function replay(id: string): Promise<{ run: PageRun; gt: SynthGt; entry: PipelineEntry }> {
+type Replayed = { run: PageRun; gt: SynthGt; entry: PipelineEntry }
+const replays = new Map<string, Promise<Replayed>>()
+
+/** Replay one recorded page through the harness, once (the A/B gates read the same replays). */
+function replay(id: string): Promise<Replayed> {
+  let p = replays.get(id)
+  if (!p) replays.set(id, (p = replayPage(id)))
+  return p
+}
+
+async function replayPage(id: string): Promise<Replayed> {
   const entry = readPipelineEntryById(id)
   const deps = await loadNodeSynthDeps()
   const r = await synthesize({ preset: entry.spec.preset, seed: entry.spec.seed }, deps)

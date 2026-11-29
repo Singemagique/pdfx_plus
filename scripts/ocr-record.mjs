@@ -1,5 +1,5 @@
 // `yarn ocr:record`: regenerate the OCR replay cache (src/shared/ocr/test-utils/ocr-cache/v1/),
-// its CACHE_INFO.json and the packaged self-test's expected result by running the tier-1 `ocr`
+// its CACHE_INFO.json and the packaged self-test's expected results by running the tier-1 `ocr`
 // vitest project in record mode (DESIGN.md §3.9.3). Pass `--baseline` to also rewrite
 // bench/ocr-baseline.json from this run's scores (the baseline is otherwise ratcheted by hand).
 //
@@ -30,6 +30,7 @@ const p = spawnSync(
     'warn',
     'src/shared/ocr/test-utils/ocr-cache/v1',
     'src/main/ocr/selftest-clean300.json',
+    'src/main/ocr/selftest-dense.json',
     'bench/ocr-baseline.json'
   ],
   { stdio: 'inherit', cwd: fileURLToPath(new URL('..', import.meta.url)) }

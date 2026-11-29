@@ -114,6 +114,7 @@ export interface TessApi {
   /**
    * Page layout only (the PSM from the variables): blocks and text lines, no recognition. A
    * `Recognize` right after it on the same image reuses that layout instead of finding it again.
+   * With no blocks the glue returns a wrapper around a NULL pointer (`TessModule.getPointer`).
    */
   AnalyseLayout?(mergeSimilarWords: boolean): PageIteratorApi | null
 }
@@ -134,12 +135,17 @@ export interface TessModule {
     unlink(path: string): void
   }
   TessBaseAPI: new () => TessApi
-  /** Glue exports `Tess.layout` needs (BoundingBox's out-parameters, the iterator's delete). */
+  /** Glue exports `Tess.layout` needs (BoundingBox's out-parameters, the iterator's own). */
   _malloc?(n: number): number
   _free?(p: number): void
   getValue?(ptr: number, type: string): number
   destroy?(o: unknown): void
-  NULL?: unknown
+  /**
+   * The C++ pointer inside a wrapper: 0 is null. The only reliable null test: a null return is a
+   * wrapper object like any other, and never `=== Module.NULL`, because wrappers are cached per
+   * class and `NULL` is the base class's.
+   */
+  getPointer?(o: unknown): number
 }
 
 export type TessFactory = (opts: EmscriptenOpts) => Promise<TessModule>
@@ -255,7 +261,7 @@ export interface Tess {
   recognize(img: GrayImage, params: TessParams): TessRecognition
   /**
    * AnalyseLayout on `img` with `params` (the pass's PSM): its blocks and text lines, in reading
-   * order; null when AnalyseLayout gave no iterator (nothing to reuse then). The image and its
+   * order; null when it found no blocks (a null iterator: nothing to reuse then). The image and its
    * layout stay loaded for `recognizeLaidOut` (the PGM file itself is unlinked). Throws TessError.
    */
   layout(img: GrayImage, params: TessParams): LayoutBlock[] | null
@@ -410,8 +416,8 @@ export async function createTess(deps: TessCoreDeps, langs: readonly string[]): 
   let laidOutAt = -1
   // BoundingBox's four int out-parameters, allocated once per engine (freed by `end`).
   let scratch = 0
-  const setImage = (img: GrayImage, params: TessParams): void => {
-    const pgm = encodePgm(img)
+  /** Set the parameters and load the image (inside `call`). */
+  const setImage = (pgm: Uint8Array, params: TessParams): void => {
     for (const [k, v] of Object.entries(params))
       if (!api.SetVariable(k, String(v))) throw new TessError('params', `${k} rejected`)
     m.FS.writeFile('/input', pgm)
@@ -425,9 +431,15 @@ export async function createTess(deps: TessCoreDeps, langs: readonly string[]): 
       }
     }
   }
-  /** Recognize on whatever is loaded, then its hOCR (rc ≠ 0 and empty hOCR are failures). */
-  const recognizeLoaded = (mark: number): TessRecognition => {
+  /**
+   * `load` the image (absent: whatever the API holds), Recognize, then its hOCR (rc ≠ 0 and empty
+   * hOCR are failures). One `call`: a malloc failure printed while loading still makes an abort in
+   * Recognize OOM-shaped.
+   */
+  const recognizeLoaded = (load?: () => void): TessRecognition => {
+    const mark = ring.mark()
     const hocr = call(() => {
+      load?.()
       const r = api.Recognize(null)
       const out = r === 0 ? api.GetHOCRText(0) : ''
       if (r !== 0) {
@@ -461,46 +473,27 @@ export async function createTess(deps: TessCoreDeps, langs: readonly string[]): 
       op++
       laidOutAt = -1
       const pgm = encodePgm(img)
-      const mark = ring.mark()
-      const hocr = call(() => {
-        for (const [k, v] of Object.entries(params))
-          if (!api.SetVariable(k, String(v))) throw new TessError('params', `${k} rejected`)
-        m.FS.writeFile('/input', pgm)
-        api.SetImageFile(1, 0)
-        const r = api.Recognize(null)
-        const out = r === 0 ? api.GetHOCRText(0) : ''
-        try {
-          m.FS.unlink('/input')
-        } catch {
-          // already gone
-        }
-        if (r !== 0) {
-          // PR0b: a WASM OOM is rc −1 with empty text; any non-zero rc is treated the same way.
-          broken = true
-          throw new TessError('oom', `Recognize returned ${r}`)
-        }
-        return out
-      })
-      const lines = ring.since(mark)
-      if (hocr.length === 0) {
-        broken = true
-        throw new TessError(
-          lines.some((l) => ALLOC_FAILURE_RE.test(l)) ? 'oom' : 'empty',
-          'empty hOCR'
-        )
-      }
-      return { hocr, stderrLines: lines.length }
+      return recognizeLoaded(() => setImage(pgm, params))
     },
     layout(img, params) {
       op++
       laidOutAt = -1
+      const pgm = encodePgm(img)
       const out = call((): LayoutBlock[] | null => {
         const glue = m as Required<TessModule>
-        if (!api.AnalyseLayout || !glue._malloc || !glue.getValue || !glue.destroy)
+        if (
+          !api.AnalyseLayout ||
+          !glue._malloc ||
+          !glue.getValue ||
+          !glue.destroy ||
+          !glue.getPointer
+        )
           throw new TessError('params', 'AnalyseLayout is not exported')
-        setImage(img, params)
+        setImage(pgm, params)
         const it = api.AnalyseLayout(false)
-        if (!it || it === glue.NULL) return null
+        // No blocks (a blank page, a dot grid, hatching): a wrapper around a null pointer. Calling
+        // or destroying it would trap and lose the engine.
+        if (!it || glue.getPointer(it) === 0) return null
         try {
           if (!scratch) scratch = glue._malloc(16)
           const p = scratch
@@ -536,7 +529,7 @@ export async function createTess(deps: TessCoreDeps, langs: readonly string[]): 
       if (laidOutAt !== op) throw new Error('recognizeLaidOut without a fresh layout')
       op++
       laidOutAt = -1
-      return recognizeLoaded(ring.mark())
+      return recognizeLoaded()
     },
     end() {
       if (ended) return

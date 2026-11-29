@@ -10,11 +10,14 @@ import {
   RECOGNIZE_ACCELERATOR,
   REQUIRED_CHILD_CHECKS,
   childTripwireFailures,
+  denseFailures,
   hasRecognizeMenuItem,
   selftestSession,
   shortcutVerdict,
-  type MenuItemLike
+  type MenuItemLike,
+  type SelftestDenseSummary
 } from './selftest'
+import { SELFTEST_DENSE } from './selftest-fixture'
 import type { FromRaster } from './process/thread-messages'
 import { FakeParent, INIT, harness, settle, triaged } from './test-utils/fake-threads'
 import { portPair } from './test-utils/port-pair'
@@ -70,6 +73,48 @@ describe('selftestSession', () => {
     expect(report.failures).toContain('triage class text, expected scanned')
     // The recognised page carries the class triage gave it.
     expect(report.page?.pageClass).toBe('text')
+  })
+})
+
+describe('denseFailures (the split page)', () => {
+  const N = SELFTEST_DENSE.expected.units
+  const dense = (over: Partial<SelftestDenseSummary> = {}): SelftestDenseSummary => ({
+    status: SELFTEST_DENSE.expected.status,
+    renderDpi: 300,
+    raster: null,
+    words: SELFTEST_DENSE.expected.words,
+    digest: SELFTEST_DENSE.expected.digest,
+    digestMatches: true,
+    textMatches: true,
+    meanConfCal: null,
+    pageClass: 'scanned',
+    units: { own: N - 1, helpers: 1 },
+    concurrency: { before: 2, after: 2 },
+    ...over
+  })
+
+  it('passes a page split and read with a helper, or by one thread alone', () => {
+    // Three units: a helper always gets one when two threads are allowed (denseFailures).
+    expect(N).toBeGreaterThanOrEqual(3)
+    expect(denseFailures(dense())).toEqual([])
+    const alone = { units: { own: N, helpers: 0 } }
+    for (const concurrency of [
+      { before: 1, after: 1 },
+      { before: 1, after: 2 },
+      { before: 2, after: 1 }
+    ])
+      expect(denseFailures(dense({ ...alone, concurrency }))).toEqual([])
+  })
+
+  it('fails when no helper ran, units are missing, or the page differs', () => {
+    expect(denseFailures(dense({ units: { own: N, helpers: 0 } }))[0]).toMatch(/no helper/)
+    // Read whole (the retry after a unit failure) gives a good page but too few units.
+    expect(denseFailures(dense({ units: { own: 0, helpers: 1 } }))[0]).toMatch(/expected/)
+    expect(denseFailures(dense({ digestMatches: false }))[0]).toMatch(/recorded replay/)
+    expect(denseFailures(dense({ textMatches: false }))[0]).toMatch(/recorded replay/)
+    expect(denseFailures(dense({ status: 'failed', reason: 'recognize-crash' }))[0]).toMatch(
+      /status failed \(recognize-crash\)/
+    )
   })
 })
 

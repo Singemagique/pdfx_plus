@@ -124,8 +124,9 @@ export const PIPELINE_SPECS: Spec[] = [
   // the same page recorded beside it for the tier-0 A/B.
   spec('smallprint6pt-letter', 'g98', { orientation: 0, adaptive: 'skip', units: 2 }),
   spec('twocol-letter7', 'g98', { orientation: 0, units: 2, cer0: true }),
+  spec('changebar-letter6', 'g98', { orientation: 0, units: 2 }),
   spec('rules-letter7', 'g98', { orientation: 0, units: 0 }),
-  ...['smallprint6pt-letter', 'twocol-letter7', 'rules-letter7'].map((p) =>
+  ...['smallprint6pt-letter', 'twocol-letter7', 'changebar-letter6', 'rules-letter7'].map((p) =>
     spec(`${p}-whole`, 'g98', { preset: p, noUnits: true, recordOnly: true })
   )
 ]

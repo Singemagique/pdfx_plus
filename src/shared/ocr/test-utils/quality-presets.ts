@@ -23,7 +23,10 @@
 //   imports a photo next to a Letter page (D4).
 // - Dense pages for the 1.1.5 units (unit-plan.ts), whose passes are split along the layout:
 //   smallprint6pt-letter (tier 1 now: one flowing block), twocol-letter7 (tier 1: two 7 pt
-//   columns, so the reading order across units is checked), rules-letter7 (tier 1: dense text
+//   columns, so the reading order across units is checked), selftest-dense (the packaged
+//   self-test's: a small 1-bit page that splits into three units or more), changebar-letter6
+//   (tier 1: short vertical change bars just left of some lines, which the layout leaves out of the
+//   lines and a unit must not read), rules-letter7 (tier 1: dense text
 //   with horizontal rules, which keep the page whole: the "lay out, then Recognize reusing it"
 //   path), and for the tier-2 A/B only: smallprint6pt-letter degraded (blur, noise, JPEG, fax,
 //   skew, a quarter turn), letter8pt-noise, title-twocol-letter8 (a heading over two columns),
@@ -123,6 +126,23 @@ function ruledGroups(ctx: LayoutContext): void {
       ctx.rule(margin, y, ctx.width - margin, y, 1)
       baseline -= 22
     }
+  }
+}
+
+/** A Letter page of 6 pt lines, a short vertical bar 3 pt left of every twelfth one. */
+function changeBars(ctx: LayoutContext): void {
+  const margin = 54
+  const size = 6
+  const words: string[] = []
+  let lines: string[][] = []
+  while (lines.length < 85) {
+    words.push(...ctx.bankWords())
+    lines = ctx.wrap(words, ctx.width - 2 * margin, size)
+  }
+  for (let k = 0; k < 85; k++) {
+    const y = ctx.height - margin - 8 - k * 8
+    ctx.line(lines[k], margin, y, size)
+    if (k % 12 === 4) ctx.rule(margin - 3, y - 2, margin - 3, y + 5, 0.8)
   }
 }
 
@@ -354,6 +374,20 @@ export const QUALITY_PRESETS: PresetDef[] = [
     place: { width: 612, height: 792 }
   },
   dense('twocol-letter7', columns(2, 7, 8.5), [], 'two columns of 7 pt text filling a Letter page'),
+  {
+    ...dense('changebar-letter6', changeBars, [], '6 pt text with short change bars on its left'),
+    // The font whose units read the most bars as words before they were left out of the crops.
+    font: 'courier'
+  },
+  {
+    ...dense(
+      'selftest-dense',
+      fullPage(24, 6, 7.5),
+      [{ op: 'binarize', threshold: 128 }],
+      'a small page filled with 6 pt text, 1-bit'
+    ),
+    page: { width: 432, height: 360 }
+  },
   dense('rules-letter7', ruledGroups, [], 'three groups of 7 pt lines between horizontal rules'),
   dense(
     'smallprint6pt-letter-blur',

@@ -9,6 +9,7 @@ import { fitRaster, type PixelCaps, type TriagePage } from '../../../shared/ocr/
 import { FPDF_RENDER_NO_SMOOTHIMAGE, RENDER_FLAGS } from './raster-core'
 import {
   ADAPTIVE_MAX_DPI,
+  charCount,
   passScore,
   type AdaptiveRequest,
   type RecognizeOutcome
@@ -65,9 +66,32 @@ export function adaptiveRender(
   return fit
 }
 
-/** Keep the adaptive result only when it scores higher (Σ conf × chars, §3.4.5). */
+/**
+ * When the first read is already good (char-weighted mean raw confidence ≥ `rawMean`), the adaptive
+ * read must score more than `lead` times as much: on noisy or halftoned print a bigger raster often
+ * scores a fraction of a percent higher and reads worse.
+ *
+ * [measured: 6 pt strips and Letter pages with 12 kinds of damage (noise, fax, low resolution, blur,
+ * JPEG), up to 3 fonts. Chosen on seeds 1-10: 169 pages got an adaptive read, and any lead keeps 27
+ * that read better (by CER) and 24 that read worse; this rule keeps 20 and 0. On 257 reads of unseen
+ * seeds (101-120 and 201-210, the Letter pages both split and whole): 47 and 65 before, 25 and 0
+ * now, mean recall .97861 to .98087, mean CER .01320 to .01224. The cost is the small true gains it
+ * turns down: on unseen seeds the worst preset loses .0001 of recall (fax) or gains .0001 of CER
+ * (noisy fax); on the tuning seeds low-resolution noisy print gains .0006 of CER, and of recall
+ * .0007. Synthetic pages only.]
+ */
+export const KEEP_ADAPTIVE = { rawMean: 88, lead: 1.02 } as const
+
+/**
+ * Keep the adaptive result only when it scores higher (Σ conf × chars, §3.4.5), and clearly higher
+ * when the first read is good (KEEP_ADAPTIVE): between two good reads a small lead says nothing.
+ * The same rule for split and whole pages: splitting moves a score by ~0.2%, which must not be
+ * what decides.
+ */
 export function keepAdaptive(first: RecognizeOutcome, second: RecognizeOutcome): boolean {
-  return passScore(second.raw) > passScore(first.raw)
+  const score = passScore(first.raw)
+  const good = score >= KEEP_ADAPTIVE.rawMean * charCount(first.raw)
+  return passScore(second.raw) > score * (good ? KEEP_ADAPTIVE.lead : 1)
 }
 
 /** The affine from a result's OCR-copy pixels to the overlay frame (pt, bottom-left origin). */

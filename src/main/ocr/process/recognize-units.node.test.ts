@@ -140,6 +140,27 @@ describe('units: when a pass is laid out', () => {
     }
   })
 
+  it('only PSM 3 passes are laid out, never a band read', () => {
+    const laidOut: number[] = []
+    const bad = hocr([words(16, 20)])
+    const out = recognizePage(
+      {
+        recognize: () => ({ hocr: bad }),
+        layout: (_img: GrayImage, p: TessParams) => {
+          laidOut.push(p.tessedit_pageseg_mode)
+          return denseLayout()
+        },
+        recognizeLaidOut: () => ({ hocr: bad })
+      },
+      dense(),
+      300,
+      { langs: ['eng'] }
+    )
+    expect(out.passes.map((p) => p.id)).toContain('band')
+    expect(laidOut.length).toBeGreaterThan(0)
+    expect(new Set(laidOut)).toEqual(new Set([3]))
+  })
+
   it('records the layout, then each unit (`pass1#u<i>`), for the replay cache', () => {
     const { engine: e } = engine()
     const out = recognizePage(e, dense(), 300, { langs: ['eng'], returnHocr: true })
@@ -165,9 +186,9 @@ describe('units: the drivers', () => {
         steps.push(step)
         // Answered out of order, as threads would: the results are still by index.
         const res = await Promise.all(
-          step.boxes.map(
+          step.units.map(
             (_, i) =>
-              new Promise<string>((r) => setTimeout(() => r(UNIT), (step.boxes.length - i) * 2))
+              new Promise<string>((r) => setTimeout(() => r(UNIT), (step.units.length - i) * 2))
           )
         )
         return res
@@ -177,6 +198,28 @@ describe('units: the drivers', () => {
     expect(steps[0].recipe).toEqual({ thresholding: 0, dpi: 300 })
     expect(calls.recognize).toHaveLength(0) // nothing ran on the page's own engine
     expect(stable(out)).toEqual(stable(sync))
+  })
+
+  it('a Sauvola adaptive pass gives its units that thresholding and DPI', async () => {
+    const steps: UnitStep[] = []
+    await recognizePageAsync(engine().engine, dense(), 461, {
+      langs: ['eng'],
+      reuse: { plan: { quarterTurns: 0, skewDeg: 0 }, recipe: { psm: 3, thresholding: 2 } },
+      units: async (step) => {
+        steps.push(step)
+        return step.units.map(() => UNIT)
+      }
+    })
+    expect(steps.map((s) => s.recipe)).toEqual([{ thresholding: 2, dpi: 461 }])
+  })
+
+  it('the merged mean confidence is over the words of every unit', async () => {
+    const out = await recognizePageAsync(engine().engine, dense(), 300, {
+      langs: ['eng'],
+      units: async (step) => step.units.map((_, i) => hocr([words(30, i === 0 ? 99 : 91)]))
+    })
+    const k = out.passes[0].units!
+    expect(out.raw.meanConf).toBeCloseTo((99 + 91 * (k - 1)) / k, 6)
   })
 
   it('a caller answering the wrong number of units fails the page', async () => {

@@ -26,7 +26,7 @@ import { createTess, type Tess, type TessFactory } from '../../../shared/ocr/eng
 import { gunzipTraineddata, loadGlue } from './engine-node'
 import { describeRecognizeError, recognizePageAsync, recognizeRawPass1 } from './recognize-core'
 import type { EngineAssets, FromRecognize, ToRecognize } from './thread-messages'
-import { cropGray, unitParams, validRecipe, validSpan, type UnitSpan } from './unit-plan'
+import { unitImage, unitParams, validRecipe, validSpan, type UnitSpan } from './unit-plan'
 
 const port = parentPort
 if (!port) throw new Error('recognize-thread must run in a worker_thread')
@@ -184,12 +184,12 @@ async function handle(msg: ToRecognize): Promise<void> {
             new Promise<string[]>((resolve, reject) => {
               // The crops go straight into one shared buffer: no copy per thread that reads them.
               let total = 0
-              for (const b of step.boxes) total += (b.x1 - b.x0) * (b.y1 - b.y0)
+              for (const { box: b } of step.units) total += (b.x1 - b.x0) * (b.y1 - b.y0)
               const sab = new SharedArrayBuffer(total)
               const view = new Uint8Array(sab)
               let offset = 0
-              const units = step.boxes.map((b) => {
-                const c = cropGray(step.source, b, view, offset)
+              const units = step.units.map((u) => {
+                const c = unitImage(step.source, u, view, offset)
                 const s = { offset, width: c.width, height: c.height }
                 offset += c.width * c.height
                 return s

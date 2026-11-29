@@ -13,8 +13,10 @@ name: OCR bench
 #   on the helpers the app would give it), blocking on Windows only: letter10pt median ≤ 6 s at
 #   both n, and a Letter page filled with 6 pt text (smallprint6pt-letter) median ≤ 16 s at n = 1;
 #   smallprint6pt and smallprint6pt-letter on the 1.1.4 path (`:no-units`) are reported.
-# - units: the 1.1.5 units A/B (dense pages split vs read whole, seeds 1–5 × Helvetica/Times) and
-#   the dense-page memory run through the coordinator. Reported.
+# - units: the 1.1.5 units A/B (dense pages split vs read whole, seeds 1–5 × Helvetica/Times;
+#   reported), and the memory of one dense page read by the page's thread and its helpers, against
+#   the same page read whole: each in a fresh process, at n = 4 (the runner has 4 vCPUs, where the
+#   app itself would run 2). The memory is reported; that helpers really ran is asserted.
 #
 # Not here yet (§3.9.3 tier 2): the olmOCR-bench and DocLayNet subsets, and the real corpus's
 # Find-recall gate, which waits for bench/ocr-real/ to be committed.
@@ -161,10 +163,26 @@ jobs:
       - name: Install dependencies
         run: yarn install --frozen-lockfile --ignore-scripts
 
-      - name: Units A/B (dense pages, split vs whole) and memory
+      # Before the A/B, and one process per mode: RSS never shrinks back.
+      - name: Units memory (one dense page, n = 4, split then whole)
         shell: bash
         env:
-          PDFX_OCR_BENCH: ab,units-memory
+          PDFX_OCR_BENCH: units-memory
+          PDFX_OCR_BENCH_OUT: ${{ runner.temp }}/ocr-bench
+          PDFX_OCR_BENCH_CPUS: '6'
+        run: |
+          status=0
+          for mode in units whole; do
+            PDFX_OCR_BENCH_MEM_MODE=$mode \
+              yarn vitest run --project ocr src/main/ocr/process/bench.ocr.test.ts || status=1
+          done
+          exit $status
+
+      - name: Units A/B (dense pages, split vs whole)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          PDFX_OCR_BENCH: ab
           PDFX_OCR_BENCH_OUT: ${{ runner.temp }}/ocr-bench
           PDFX_OCR_BENCH_AB_SEEDS: '1,2,3,4,5'
         run: yarn vitest run --project ocr src/main/ocr/process/bench.ocr.test.ts

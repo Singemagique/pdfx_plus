@@ -20,9 +20,13 @@
 //              ground truth: means per preset for both, whether the adaptive pass ran and was kept
 //              under each, the units per pass, and the calibration error (ECE, TESS_CORE7) of the
 //              split pages' word confidences against the same pages read whole. Reported.
-//   units-memory  a job of dense pages (smallprint6pt-letter and its fax variant, whose adaptive
-//              pass is ~20 MP) through the real coordinator at this machine's n, split and not: the
-//              process RSS peak (this Node process playing the utility process). Reported.
+//   units-memory  one-page jobs (the case where every other thread is free to help), of
+//              smallprint6pt-letter and of its fax variant (whose adaptive pass is ~17 MP), through
+//              the real coordinator at n = 4 (PDFX_OCR_BENCH_CPUS=6): the process RSS peak (this
+//              Node process playing the utility process). RSS only means something in a fresh
+//              process, so it runs alone and reads ONE mode, PDFX_OCR_BENCH_MEM_MODE=units|whole.
+//              The figures are reported; that helpers ran (and, on the fax page, that its adaptive
+//              pass ran, with at most n − 2 helpers) is asserted, so a run without them is red.
 //   scale      a 1,000-page synthetic scan (PDFX_OCR_SCALE_PAGES) opened, triaged and recognised in
 //              ONE job through the real coordinator, raster thread and recognize threads; this Node
 //              process plays the utility process (its RSS is the budget: ≤ 2.5 GB) and the receiving
@@ -142,6 +146,7 @@ const REPS = Number(process.env.PDFX_OCR_BENCH_REPS ?? 5)
 const AB_PRESETS = list(process.env.PDFX_OCR_BENCH_AB_PRESETS, [
   'smallprint6pt-letter',
   'twocol-letter7',
+  'changebar-letter6',
   'rules-letter7',
   'smallprint6pt-letter-blur',
   'smallprint6pt-letter-noise',
@@ -454,8 +459,10 @@ describe.runIf(on('sweep') || on('ab'))('tier 2: sweep and the units A/B', () =>
             ])
           ),
           // Pages where only one of the two reads RAN the adaptive pass, and pages where they KEPT
-          // different passes: keepAdaptive compares two close scores, which splitting can tip
-          // [measured: 4 of 35 split noisy pages; Times seed 15 fell from recall 0.995 to 0.966].
+          // different passes. Splitting moves a first read's score a little (Times seed 15, noisy:
+          // 1,452,864 split, 1,455,213 whole, both recall 0.995), which once decided against an
+          // adaptive read of 1,453,021 (recall 0.966). keepAdaptive now wants a clear lead over a
+          // good first read, split or whole, so a flip here should be rare.
           adaptiveFlips: pr.filter((r) => r.units.adaptiveRan !== r.whole.adaptiveRan).length,
           keptFlips: pr.filter((r) => r.units.kept !== r.whole.kept).length
         }
@@ -529,6 +536,8 @@ function thisSystem(): { totalmem: number; availableMemory: number; cpus: number
 
 interface RealCoordinator {
   c: Coordinator
+  /** Pages sent to the raster thread so far (a page with an adaptive pass counts twice). */
+  renders(): number
   connect(): { got: FromOcr[]; post: (m: unknown) => void; close: () => void }
   heartbeat(): Promise<Heartbeat>
   dispose(): void
@@ -542,9 +551,20 @@ async function realCoordinator(o: { noUnits?: boolean } = {}): Promise<RealCoord
   })
   const recognize = await bundleEntry(here('./recognize-thread.ts'))
   const parent = new FakeParent()
+  let renders = 0
   const c = new Coordinator({
     parent,
-    spawnRaster: () => new Worker(raster.file, threadOptions()),
+    spawnRaster: () => {
+      const w = new Worker(raster.file, threadOptions())
+      return {
+        postMessage: (m: unknown, transfer?: readonly ArrayBuffer[]) => {
+          if ((m as { type?: string }).type === 'render') renders++
+          w.postMessage(m, transfer as ArrayBuffer[] | undefined)
+        },
+        on: (event: string, listener: Parameters<Worker['on']>[1]) => w.on(event, listener),
+        terminate: () => w.terminate()
+      }
+    },
     spawnRecognize: () => new Worker(recognize.file, threadOptions()),
     loadPdfium: async () => WebAssembly.compile(await readFile(PDFIUM_WASM_PATH)),
     loadEngine,
@@ -560,6 +580,7 @@ async function realCoordinator(o: { noUnits?: boolean } = {}): Promise<RealCoord
   parent.send({ init: { ...INIT.init, paths: nodeModulesEnginePaths() } })
   return {
     c,
+    renders: () => renders,
     connect() {
       const [coordinatorEnd, mainEnd] = portPair()
       parent.send({ port: {} }, [coordinatorEnd])
@@ -740,54 +761,60 @@ describe.runIf(on('timing') || on('units-memory'))('tier 2: through the coordina
   )
 
   it.runIf(on('units-memory'))(
-    'units memory: dense pages through the coordinator, split and whole',
+    'units memory: one dense page at a time, every other thread free to help',
     async () => {
-      const pdfs = await Promise.all(
-        ['smallprint6pt-letter', 'smallprint6pt-letter-fax'].map((preset) =>
-          synthesize({ preset, seed: 1 }, deps)
-        )
-      )
-      const copies = Number(process.env.PDFX_OCR_BENCH_MEM_COPIES ?? 4)
-      const bytes = await concat(
-        pdfs.map((p) => p.pdfBytes),
-        copies
-      )
-      const out: Record<string, unknown> = { platform: process.platform, copies }
-      for (const mode of ['units', 'whole'] as const) {
+      const mode = process.env.PDFX_OCR_BENCH_MEM_MODE === 'whole' ? 'whole' : 'units'
+      const out: Record<string, unknown> = {
+        platform: process.platform,
+        mode,
+        perWorkerBudget: perWorkerBudget(process.platform)
+      }
+      for (const preset of ['smallprint6pt-letter', 'smallprint6pt-letter-fax']) {
+        const fax = preset.endsWith('-fax')
+        const { pdfBytes, gt } = await synthesize({ preset, seed: 1 }, deps)
         const rc = await realCoordinator({ noUnits: mode === 'whole' })
         try {
           const port = rc.connect()
-          await openTriaged(port, 'm', bytes, 2 * copies)
+          await openTriaged(port, 'm', pdfBytes, 1)
           const before = process.memoryUsage.rss()
           let peak = before
-          let helpersPeak = 0
+          const helpers = { first: 0, adaptive: 0 }
           const sampler = setInterval(() => {
             peak = Math.max(peak, process.memoryUsage.rss())
-            helpersPeak = Math.max(helpersPeak, rc.c.snapshot().helpers)
-          }, 100)
-          const t = await timeJob(
-            port,
-            'm',
-            Array.from({ length: 2 * copies }, (_, i) => i),
-            pdfs[0].gt.page
-          )
+            const phase = rc.renders() > 1 ? 'adaptive' : 'first'
+            helpers[phase] = Math.max(helpers[phase], rc.c.snapshot().helpers)
+          }, 50)
+          const t = await timeJob(port, 'm', [0], gt.page)
           clearInterval(sampler)
-          const hb = await rc.heartbeat()
-          out[mode] = {
-            concurrency: hb.concurrency,
+          const n = (await rc.heartbeat()).concurrency
+          const adaptiveRan = rc.renders() > 1
+          out[preset] = {
+            concurrency: n,
             statuses: t.statuses,
             jobMs: Math.round(t.jobMs),
+            adaptiveRan,
+            helpersPeak: helpers,
             rssBefore: before,
             rssPeak: peak,
-            rssGrowth: peak - before,
-            helpersPeak
+            rssGrowth: peak - before
           }
+          expect.soft(t.statuses, `${preset} status`).toEqual(['ok'])
+          expect.soft(n, `${preset} n (PDFX_OCR_BENCH_CPUS=6 and the memory for 4)`).toBe(4)
+          expect.soft(adaptiveRan, `${preset} adaptive pass`).toBe(fax)
+          if (mode === 'units') {
+            expect.soft(helpers.first, `${preset} helpers`).toBeGreaterThan(0)
+            if (fax) {
+              // Over 12 MP: at most n − 2 helpers beside the page's own thread.
+              expect.soft(helpers.adaptive, 'fax adaptive helpers').toBeGreaterThan(0)
+              expect.soft(helpers.adaptive, 'fax adaptive helpers').toBeLessThanOrEqual(n - 2)
+            }
+          } else expect.soft(helpers, `${preset} read whole`).toEqual({ first: 0, adaptive: 0 })
           port.close()
         } finally {
           rc.dispose()
         }
       }
-      write('units-memory', out)
+      write(`units-memory-${mode}`, out)
     },
     3_600_000
   )

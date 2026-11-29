@@ -1,12 +1,13 @@
 // The coordinator's placement of split passes' units (1.1.5, unit-plan.ts) with scripted threads:
 // the page's own thread reads only its own units, idle threads help (by page rank, capped at
-// n − 1, n − 2 for a big page), a helper that dies or hangs gives its unit back, a unit that fails
-// twice fails the page, cancel lets a helper finish and discards its answer, a thread reading a
-// unit is never shed or handed a page, and units count towards the recycle.
+// n − 1, n − 2 for a big page), a helper that dies or hangs gives its unit back, a unit that keeps
+// failing is a failure of the page, whose retry is read whole (never split), cancel lets a helper
+// finish and discards its answer, a thread reading a unit is never shed or handed a page, and units
+// count towards the recycle.
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { PageResult } from '../../../shared/ocr/protocol'
+import type { Heartbeat, PageResult } from '../../../shared/ocr/protocol'
 import { recognizeWatchdogMs } from './budget'
 import { Coordinator, unitBytesCap } from './coordinator'
 import {
@@ -52,12 +53,19 @@ async function open(port: FakePort, src: string): Promise<void> {
   await settle()
 }
 
-function recognize(port: FakePort, jobId: string, src: string, idx: number[], dpi = 72): void {
+function recognize(
+  port: FakePort,
+  jobId: string,
+  src: string,
+  idx: number[],
+  dpi = 72,
+  page = PAGE
+): void {
   port.send({
     recognize: {
       jobId,
       src,
-      pages: idx.map((index) => ({ index, ...PAGE })),
+      pages: idx.map((index) => ({ index, ...page })),
       opts: { langs: ['eng'], renderDpi: dpi }
     }
   })
@@ -66,11 +74,17 @@ function recognize(port: FakePort, jobId: string, src: string, idx: number[], dp
 const results = (port: FakePort): Array<{ jobId: string; index: number; page: PageResult }> =>
   port.of('result') as Array<{ jobId: string; index: number; page: PageResult }>
 
-/** Every page splits its first pass into `k` units. */
+type Held = { msg: UnitMsg; thread: FakeRecognizer }
+
+/** Every page splits its first pass into `k` units, except one asked to be read whole. */
 const splitting =
   (k: number): HarnessOptions['recognize'] =>
-  (m) =>
-    unitsOf(m, k)
+  (m, t) =>
+    m.noUnits ? recognized(m, t) : unitsOf(m, k)
+
+/** Each time a thread was handed a page: was it told to read it whole? */
+const runs = (h: Harness): boolean[] =>
+  h.recognizers.flatMap((r) => r.jobs).map((j) => j.noUnits === true)
 
 /** Which threads read which (task, unit). */
 function placements(h: Harness): Array<{ thread: number; taskId: number; index: number }> {
@@ -117,6 +131,13 @@ describe('units: placement', () => {
     ])
     expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
     expect(c.snapshot()).toMatchObject({ unitsRunning: 0, helpers: 0 })
+    // The heartbeat counts them, by who read them.
+    h.parent.send({ heartbeat: {} })
+    const own = p.filter((x) => x.thread === 0).length
+    expect((h.parent.of('heartbeat') as Heartbeat[]).at(-1)!.units).toEqual({
+      own,
+      helpers: 8 - own
+    })
   })
 
   it('answers out of order still resume the page with the units in order', async () => {
@@ -152,7 +173,7 @@ describe('units: placement', () => {
     expect(results(port).map((r) => r.page.status)).toEqual(['ok', 'ok'])
   })
 
-  it('a free helper goes to the better-ranked page, ties to the batch with fewer units running', async () => {
+  it('a free helper goes to the better-ranked page', async () => {
     // Pages answer `units` only when told; helpers hold their units.
     const pagesHeld: {
       msg: Parameters<NonNullable<HarnessOptions['recognize']>>[0]
@@ -210,6 +231,98 @@ describe('units: placement', () => {
       expect(helpers.length).toBe(maxHelpers)
       expect(owner.units).toHaveLength(1)
     }
+  })
+
+  it('a big page waits for a helper still reading a cancelled page’s unit', async () => {
+    const held: Held[] = []
+    const { h, port } = await start({
+      threads: 3,
+      budgets: { bigPagePixels: 1_000_000 },
+      recognize: (m, t) => (m.width * m.height > 1_000_000 ? recognized(m, t) : unitsOf(m, 4)),
+      unit: (msg, thread) => {
+        held.push({ msg, thread })
+        return 'hang'
+      }
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(60)
+    const helpers = h.recognizers.slice(1).filter((r) => r.units.length > 0)
+    expect(helpers).toHaveLength(2)
+    port.send({ cancel: 'j' })
+    await settle(20)
+    recognize(port, 'k', 'a', [1], 72, { userUnit: 1, width: 1224, height: 1584 })
+    await settle(60)
+    const big = (): number =>
+      h.recognizers.flatMap((r) => r.jobs).filter((j) => j.width * j.height > 1_000_000).length
+    expect(big()).toBe(0)
+    for (const x of held.filter((y) => helpers.includes(y.thread)))
+      x.thread.reply(unitRead(x.msg, x.thread))
+    await settle(80)
+    expect(big()).toBe(1)
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+  })
+
+  it('after n drops, no new page starts while n threads are still busy', async () => {
+    const held: Held[] = []
+    let started = 0
+    const { h, port } = await start({
+      threads: 4,
+      recognize: (m) => (++started === 1 ? unitsOf(m, 4) : 'hang'),
+      unit: (msg, thread) => {
+        held.push({ msg, thread })
+        return 'hang'
+      }
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(80)
+    h.parent.send({ limits: { ...LIMITS, onBattery: true } }) // n = 2
+    await settle(20)
+    recognize(port, 'k', 'a', [1])
+    await settle(60)
+    // One helper answers: the page's thread and the other helpers are still at least n = 2.
+    const x = held.find((y) => y.thread !== h.recognizers[0])!
+    x.thread.reply(unitRead(x.msg, x.thread))
+    await settle(60)
+    expect(started).toBe(1)
+  })
+
+  it('a freed thread reads a waiting unit before it starts a new page', async () => {
+    const pages: {
+      msg: Parameters<NonNullable<HarnessOptions['recognize']>>[0]
+      t: FakeRecognizer
+    }[] = []
+    const { h, port } = await start({
+      threads: 2,
+      recognize: (msg, t) => {
+        pages.push({ msg, t })
+        return 'hang'
+      },
+      unit: () => 'hang'
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0, 1, 2])
+    await settle(80)
+    expect(pages).toHaveLength(2)
+    pages[0].t.reply(unitsOf(pages[0].msg, 4))
+    await settle(40)
+    pages[1].t.reply(recognized(pages[1].msg, pages[1].t))
+    await settle(60)
+    expect(h.recognizers[1].units.map((u) => u.taskId)).toEqual([pages[0].msg.taskId])
+    expect(pages).toHaveLength(2)
+  })
+
+  it('one queued unit never spawns a thread', async () => {
+    const { h, port } = await start({
+      threads: 4,
+      recognize: splitting(2),
+      unit: () => 'hang'
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(80)
+    expect(h.recognizers).toHaveLength(1)
   })
 
   it('a page that does not split never spawns a helper', async () => {
@@ -275,7 +388,7 @@ describe('units: failures', () => {
     expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
   })
 
-  it('a unit that fails twice on helpers fails the page (owner busy elsewhere)', async () => {
+  it('a unit that fails twice on helpers: the page is read again, whole', async () => {
     const ownerHeld: UnitMsg[] = []
     const { h, port } = await start({
       threads: 3,
@@ -293,33 +406,134 @@ describe('units: failures', () => {
     await settle(300)
     expect(ownerHeld.map((u) => u.index)).toEqual([0])
     expect(placements(h).filter((p) => p.index === 2 && p.thread !== 0)).toHaveLength(2)
-    expect(results(port)[0].page).toMatchObject({ status: 'failed', reason: 'recognize-crash' })
-    expect(h.recognizers[0].terminated).toBe(true)
+    expect(h.recognizers[0].terminated).toBe(true) // it was waiting for the units
+    expect(runs(h)).toEqual([false, true])
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
   })
 
-  it('a unit failing on the page’s own thread is a page error: re-queued once', async () => {
-    let pageRuns = 0
-    const { port } = await start({
-      threads: 1,
-      recognize: (m) => {
-        pageRuns++
-        return pageRuns === 1 ? unitsOf(m, 2) : recognized(m, { tripwire: 0 } as FakeRecognizer)
-      },
-      unit: (msg, t) =>
-        msg.index === 1
-          ? {
-              type: 'error',
+  it('every helper crashing (own thread healthy but slower): the page is still read, whole', async () => {
+    const { h, port } = await start({
+      threads: 4,
+      recognize: splitting(8),
+      unit: (_msg, t) => (t === h.recognizers[0] ? 'hang' : 'crash')
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(400)
+    expect(runs(h).filter((whole) => !whole)).toHaveLength(1)
+    expect(runs(h).filter((whole) => whole)).toHaveLength(1)
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+  })
+
+  it('the whole-page retry keeps the retry limit: failing again fails the page', async () => {
+    const { h, port } = await start({
+      threads: 2,
+      recognize: (m) => (m.noUnits ? 'crash' : unitsOf(m, 3)),
+      unit: (_msg, t) => (t === h.recognizers[0] ? 'hang' : 'crash')
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(300)
+    expect(runs(h).filter((whole) => whole)).toHaveLength(1)
+    expect(runs(h)).toHaveLength(2)
+    expect(results(port)[0].page).toMatchObject({ status: 'failed', reason: 'recognize-crash' })
+  })
+
+  it('helpers that always OOM halve n until the page’s own thread reads alone', async () => {
+    const { h, c, port } = await start({
+      threads: 4,
+      recognize: splitting(8),
+      unit: (msg, t): FromRecognize =>
+        t === h.recognizers[0]
+          ? unitRead(msg, t)
+          : {
+              type: 'unit-error',
               taskId: msg.taskId,
-              name: 'RuntimeError',
-              message: 'unreachable',
+              batch: msg.batch,
+              index: msg.index,
+              name: 'OcrOutOfMemory',
+              message: 'out of memory: Init',
               tripwire: 0
             }
-          : unitRead(msg, t)
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(400)
+    expect(c.snapshot().concurrency).toBe(1)
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+  })
+
+  it('a unit failing in the adaptive pass keeps the first result, with no retry', async () => {
+    const { h, port } = await start({
+      threads: 1,
+      recognize: (m, t) => {
+        if (m.reuse) return unitsOf(m, 2)
+        const r = recognized(m, t) as Extract<FromRecognize, { type: 'result' }>
+        r.result.adaptive = { dpi: 144, measured: 10, script: 'xheight' }
+        return r
+      },
+      unit: () => 'crash'
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(200)
+    expect(h.recognizers.flatMap((r) => r.jobs).map((j) => !!j.reuse)).toEqual([false, true])
+    expect(results(port)[0].page).toMatchObject({ status: 'ok', renderDpi: 72 })
+  })
+
+  it.each([
+    ['error', {}],
+    // What the thread answers when it refuses a unit: never expected for its own, never retried.
+    ['unit-error', { batch: 1, index: 1 }]
+  ])(
+    'a unit failing on the page’s own thread (`%s`) fails the page: re-queued once, read whole',
+    async (type, more) => {
+      const { h, port } = await start({
+        threads: 1,
+        recognize: splitting(2),
+        unit: (msg, t) =>
+          msg.index === 1
+            ? ({
+                type,
+                taskId: msg.taskId,
+                ...more,
+                name: 'RuntimeError',
+                message: 'unreachable',
+                tripwire: 0
+              } as FromRecognize)
+            : unitRead(msg, t)
+      })
+      await open(port, 'a')
+      recognize(port, 'j', 'a', [0])
+      await settle(150)
+      expect(h.recognizers[0].units.map((u) => u.index)).toEqual([0, 1])
+      expect(runs(h)).toEqual([false, true])
+      expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+    }
+  )
+
+  it('the page’s own thread dying on a unit: the same', async () => {
+    const { h, port } = await start({
+      threads: 1,
+      recognize: splitting(2),
+      unit: () => 'crash'
     })
     await open(port, 'a')
     recognize(port, 'j', 'a', [0])
     await settle(150)
-    expect(pageRuns).toBe(2)
+    expect(runs(h)).toEqual([false, true])
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+  })
+
+  it('a page that dies before it splits (in the layout) is read whole the second time', async () => {
+    const { h, port } = await start({
+      threads: 1,
+      recognize: (m, t) => (m.noUnits ? recognized(m, t) : 'crash')
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(150)
+    expect(runs(h)).toEqual([false, true])
     expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
   })
 
@@ -349,6 +563,50 @@ describe('units: failures', () => {
     expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
   })
 
+  it('a unit that hangs two helpers: the page is read whole, before its own watchdog', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    const { h, port } = await start({
+      threads: 2,
+      recognize: splitting(3),
+      unit: () => 'hang'
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0], 300)
+    await settle(80)
+    for (let i = 0; i < 2; i++) {
+      expect(runs(h)).toEqual([false])
+      vi.advanceTimersByTime(recognizeWatchdogMs(100) + 1)
+      await settle(80)
+    }
+    expect(runs(h).sort()).toEqual([false, true])
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+  })
+
+  it('a unit’s watchdog ends with it: it never retires the helper during its next unit', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    const held: Held[] = []
+    const { h, port } = await start({
+      threads: 2,
+      recognize: splitting(5),
+      unit: (msg, thread) => {
+        held.push({ msg, thread })
+        return 'hang'
+      }
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0], 300)
+    await settle(80)
+    const helper = h.recognizers[1]
+    vi.advanceTimersByTime(40_000)
+    const x = held.find((y) => y.thread === helper)!
+    helper.reply(unitRead(x.msg, helper))
+    await settle(40)
+    expect(helper.units).toHaveLength(2)
+    vi.advanceTimersByTime(30_000) // 70 s after the first unit, 30 s into the second
+    await settle(40)
+    expect(helper.terminated).toBe(false)
+  })
+
   it('a malformed `units` message fails the page like a thread error (bounds, recipe, cap)', async () => {
     const bad: Array<(m: FromRecognize & { type: 'units' }) => void> = [
       (m) => (m.units[1] = { offset: 100, width: 11, height: 10 }), // past the buffer
@@ -357,12 +615,10 @@ describe('units: failures', () => {
       (m) => (m.data = new SharedArrayBuffer(unitBytesCap({ width: 612, height: 792 }) + 1))
     ]
     for (const mutate of bad) {
-      let runs = 0
       const { h, port } = await start({
         threads: 2,
         recognize: (m, t) => {
-          runs++
-          if (runs > 1) return recognized(m, t)
+          if (m.noUnits) return recognized(m, t)
           const u = unitsOf(m, 2) as FromRecognize & { type: 'units' }
           mutate(u)
           return u
@@ -371,7 +627,7 @@ describe('units: failures', () => {
       await open(port, 'a')
       recognize(port, 'j', 'a', [0])
       await settle(120)
-      expect(runs).toBe(2) // re-queued once, like an error
+      expect(runs(h)).toEqual([false, true]) // re-queued once, like an error, and read whole
       expect(h.recognizers.flatMap((r) => r.units)).toHaveLength(0)
       expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
     }
@@ -467,6 +723,35 @@ describe('units: cancel, shedding, recycling', () => {
     expect(helper.terminated).toBe(false)
   })
 
+  it('a helper failing on a dropped batch never charges the page being read again', async () => {
+    const { h, port } = await start({
+      threads: 2,
+      recognize: (m) => (m.noUnits ? 'hang' : unitsOf(m, 3)),
+      unit: () => 'hang'
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(60)
+    const [owner, first] = h.recognizers
+    // The unit fails once (charged), and a second helper reads it...
+    first.crash()
+    await settle(60)
+    const second = h.recognizers[2]
+    expect(second.units.map((u) => u.index)).toEqual(first.units.map((u) => u.index))
+    // ...when the page's own thread dies: the page is read again, whole, on another thread.
+    owner.crash()
+    await settle(60)
+    const reader = h.recognizers.find((r) => r.jobs.some((j) => j.noUnits))!
+    // The old unit's second failure is nobody's.
+    second.crash()
+    await settle(60)
+    expect(results(port)).toHaveLength(0)
+    expect(reader.terminated).toBe(false)
+    reader.reply(recognized(reader.jobs[0], reader))
+    await settle(60)
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+  })
+
   it('prefers an idle thread whose engine already has the batch’s languages', async () => {
     const { h, port } = await start({ threads: 3, recognize: splitting(2) })
     await open(port, 'a')
@@ -513,5 +798,18 @@ describe('units: cancel, shedding, recycling', () => {
     const helpers = h.recognizers.slice(1)
     expect(helpers.some((r) => r.terminated && r.units.length === 2)).toBe(true)
     expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+  })
+
+  it('a page’s own units count towards its thread’s recycle', async () => {
+    const { h, port } = await start({
+      threads: 1,
+      recognize: splitting(6),
+      budgets: { recyclePages: 5 }
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(120)
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+    expect(h.recognizers[0].terminated).toBe(true)
   })
 })

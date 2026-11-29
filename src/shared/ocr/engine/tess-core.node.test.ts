@@ -31,6 +31,8 @@ interface FakeScript {
   recognizeRc?: number
   hocr?: string
   stderrDuringRecognize?: string[]
+  /** printErr lines while the image is loaded (SetImageFile), before Recognize. */
+  stderrDuringLoad?: string[]
   quitIn?: 'Init' | 'Recognize'
   abortIn?: 'Recognize'
   /** The RuntimeError message of `abortIn` (default: the bare abort this build throws). */
@@ -68,6 +70,7 @@ function fake(script: FakeScript = {}) {
       }
       SetImageFile(): void {
         calls.push('setImageFile')
+        for (const l of script.stderrDuringLoad ?? []) o.printErr(l)
       }
       Recognize(): number {
         calls.push('recognize')
@@ -168,8 +171,9 @@ describe('createTess', () => {
       'set:thresholding_method=0',
       'write:/input',
       'setImageFile',
-      'recognize',
-      'unlink:/input'
+      // Decoded by then: the PGM copy is not held through the recognition.
+      'unlink:/input',
+      'recognize'
     ])
   })
 
@@ -242,6 +246,15 @@ describe('createTess', () => {
     expect(() => t2.recognize(IMG, fullPageParams(300))).toThrow(
       expect.objectContaining({ kind: 'oom' })
     )
+    // The same when it failed while the image was loaded, before Recognize.
+    const loading = fake({ hocr: '', stderrDuringLoad: leptonica })
+    const t2b = await createTess(
+      { factory: loading.factory, wasmModule: EMPTY_WASM, traineddata: DATA },
+      ['eng']
+    )
+    expect(() => t2b.recognize(IMG, fullPageParams(300))).toThrow(
+      expect.objectContaining({ kind: 'oom' })
+    )
     // Empty hOCR without an allocation failure is still a failure, never "no text".
     const quiet = fake({ hocr: '' })
     const t3 = await createTess(
@@ -282,6 +295,14 @@ describe('createTess', () => {
 
   it('an abort or glue error that is an allocation failure is OOM-shaped (and resets the exit code)', async () => {
     const cases: Array<[string, FakeScript]> = [
+      // The allocation failed while the image was loaded; only Recognize then aborts.
+      [
+        'printErr malloc fail while loading, then a bare Aborted()',
+        {
+          abortIn: 'Recognize',
+          stderrDuringLoad: ['Error in pixCreateNoInit: pixdata_malloc fail for data']
+        }
+      ],
       // A failed operator new: the bare abort, but Leptonica said why on printErr first.
       [
         'printErr malloc fail, then a bare Aborted()',
@@ -411,18 +432,30 @@ describe('createTess', () => {
 /**
  * A module whose API also lays out (units, 1.1.5): AnalyseLayout returns an iterator over
  * `blocks` (block boxes and their line boxes), BoundingBox writes its four ints into a fake heap.
+ * `null` is the real glue's "no blocks": not a JS null but a truthy wrapper around pointer 0, whose
+ * every use traps (layout.ocr.test.ts runs the shipped glue on such pages).
  */
 function layoutFake(blocks: { type: number; box: number[]; lines: number[][] }[] | null) {
   const base = fake({ hocr: '<laid-out/>' })
   const heap = new Map<number, number>()
   const log: string[] = []
+  const trap = (): never => {
+    throw new WebAssembly.RuntimeError('null function or function signature mismatch')
+  }
+  const nullIterator: PageIteratorApi = {
+    Begin: trap,
+    Next: trap,
+    IsAtBeginningOf: trap,
+    BlockType: trap,
+    BoundingBox: trap
+  }
   const factory = async (o: EmscriptenOpts): Promise<TessModule> => {
     const m = await base.factory(o)
     const Api = m.TessBaseAPI
     class LayoutApi extends Api {
       AnalyseLayout(): PageIteratorApi | null {
         base.calls.push('analyseLayout')
-        if (blocks === null) return null
+        if (blocks === null) return nullIterator
         // Positions: (block, line) in order.
         const pos = blocks.flatMap((b, bi) => b.lines.map((_, li) => [bi, li] as const))
         let k = 0
@@ -450,8 +483,8 @@ function layoutFake(blocks: { type: number; box: number[]; lines: number[][] }[]
       },
       _free: (p: number) => log.push(`free:${p}`),
       getValue: (p: number) => heap.get(p) ?? -1,
-      destroy: () => log.push('destroy'),
-      NULL: null
+      destroy: (o: unknown) => (o === nullIterator ? trap() : log.push('destroy')),
+      getPointer: (o: unknown) => (o === nullIterator ? 0 : 4096)
     }
   }
   return { factory, calls: base.calls, log }
@@ -521,7 +554,7 @@ describe('layout (units)', () => {
     expect(tess.broken).toBe(false)
   })
 
-  it('no iterator: null, and nothing to reuse', async () => {
+  it('no blocks (a null-pointer wrapper, never touched): null, nothing to reuse, engine intact', async () => {
     const f = layoutFake(null)
     const tess = await createTess(
       { factory: f.factory, wasmModule: EMPTY_WASM, traineddata: DATA },
@@ -529,6 +562,25 @@ describe('layout (units)', () => {
     )
     expect(tess.layout(IMG, fullPageParams(300))).toBeNull()
     expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
+    expect(tess.broken).toBe(false)
+    expect(f.log).toEqual([]) // nothing allocated, nothing destroyed
+    expect(tess.recognize(IMG, fullPageParams(300)).hocr).toBe('<laid-out/>')
+  })
+
+  it('a glue without getPointer cannot tell a null iterator: a params error, never a trap', async () => {
+    const f = layoutFake(null)
+    const tess = await createTess(
+      {
+        factory: async (o) => ({ ...(await f.factory(o)), getPointer: undefined }),
+        wasmModule: EMPTY_WASM,
+        traineddata: DATA
+      },
+      ['eng']
+    )
+    expect(() => tess.layout(IMG, fullPageParams(300))).toThrow(
+      expect.objectContaining({ kind: 'params' })
+    )
+    expect(f.calls).not.toContain('analyseLayout')
   })
 
   it('a glue without AnalyseLayout fails the call as a params error', async () => {

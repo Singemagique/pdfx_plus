@@ -32,7 +32,7 @@
 // the page, so the result does not depend on the driver.
 
 import { calibrate, TESS_CORE7, thresholdsFor } from '../../../shared/ocr/calibration'
-import type { CalibrationTable, GrayImage, PxBox, RawOcr } from '../../../shared/ocr/engine/types'
+import type { CalibrationTable, GrayImage, RawOcr } from '../../../shared/ocr/engine/types'
 import {
   TessError,
   fullPageParams,
@@ -42,11 +42,12 @@ import {
 import { hocrToRaw, parseHocr } from '../../../shared/ocr/hocr'
 import {
   UNIT_TUNING,
-  cropGray,
   offsetRaw,
   planUnits,
+  unitImage,
   unitLangs,
   unitParams,
+  type Unit,
   type UnitRecipe
 } from './unit-plan'
 import { noXHeightScript } from '../../../shared/ocr/map'
@@ -110,10 +111,13 @@ export interface RecognizeEngine {
   recognizeLaidOut?(): { hocr: string }
 }
 
-/** One split pass, handed to the driver: read each box of `source` with `recipe`, in order. */
+/**
+ * One split pass, handed to the driver: read each unit of `source` (its pixels: `unitImage`) with
+ * `recipe`, in order.
+ */
 export interface UnitStep {
   source: Gray
-  boxes: PxBox[]
+  units: Unit[]
   recipe: UnitRecipe
 }
 
@@ -302,7 +306,8 @@ export function passScore(raw: RawOcr): number {
 
 const wordCount = (raw: RawOcr): number => raw.lines.reduce((n, l) => n + l.words.length, 0)
 
-function charCount(raw: RawOcr): number {
+/** The OCR's non-space characters. */
+export function charCount(raw: RawOcr): number {
   let n = 0
   for (const l of raw.lines) for (const w of l.words) n += [...w.text.trim()].length
   return n
@@ -422,7 +427,10 @@ export interface RecognizePageOptions {
   adaptive?: boolean
   /** The request's languages: only pages in UNIT_LANGS are split (absent: never). */
   langs?: readonly string[]
-  /** Tests only: never lay out or split a pass (the 1.1.4 path, for the A/B gates). */
+  /**
+   * Never lay out or split a pass (the 1.1.4 path): a page's retry after a recognize failure
+   * (coordinator.ts), and the other side of the A/B tests.
+   */
   noUnits?: boolean
   /**
    * The page's edit rotation (§3.4.5 priors): pass 1 reads the copy turned this way first when it
@@ -437,7 +445,7 @@ type Steps<T> = Generator<UnitStep, T, string[]>
 /** Read a step's units in order on `engine` (the synchronous driver). */
 function unitsInOrder(engine: RecognizeEngine, step: UnitStep): string[] {
   const params = unitParams(step.recipe)
-  return step.boxes.map((b) => engine.recognize(cropGray(step.source, b), params).hocr)
+  return step.units.map((u) => engine.recognize(unitImage(step.source, u), params).hocr)
 }
 
 /** Recognise one page raster (see the header); a split pass's units run in order on `engine`. */
@@ -470,7 +478,7 @@ export async function recognizePageAsync(
     if (r.done) return r.value
     const step = r.value
     const hocr = opts.units ? await opts.units(step) : unitsInOrder(engine, step)
-    if (hocr.length !== step.boxes.length) throw new Error('unit results do not match the units')
+    if (hocr.length !== step.units.length) throw new Error('unit results do not match the units')
     r = g.next(hocr)
   }
 }
@@ -541,12 +549,11 @@ function* pageSteps(
       thresholding: params.thresholding_method === 2 ? 2 : 0,
       dpi: params.user_defined_dpi
     }
-    const boxes = plan.map((u) => u.box)
-    const got = yield { source: image, boxes, recipe }
+    const got = yield { source: image, units: plan, recipe }
     const lines: RawOcr['lines'] = []
-    boxes.forEach((b, i) => {
-      if (opts.returnHocr) recordAs(`${id}#u${i}`, cropGray(image, b), unitParams(recipe), got[i])
-      lines.push(...offsetRaw(hocrToRaw(parseHocr(got[i])), b.x0, b.y0))
+    plan.forEach((u, i) => {
+      if (opts.returnHocr) recordAs(`${id}#u${i}`, unitImage(image, u), unitParams(recipe), got[i])
+      lines.push(...offsetRaw(hocrToRaw(parseHocr(got[i])), u.box.x0, u.box.y0))
     })
     // hocrToRaw's page mean: the mean word confidence over the words that have one.
     let cs = 0
@@ -559,7 +566,7 @@ function* pageSteps(
         }
     return {
       raw: { lines, meanConf: cn > 0 ? cs / cn : null, confSource: cn > 0 ? 'word' : 'none' },
-      units: boxes.length
+      units: plan.length
     }
   }
   function* run(

@@ -118,7 +118,7 @@ export type ToRecognize =
       reuse?: ReuseHint
       /** Ask for the adaptive pass (default true). */
       adaptive?: boolean
-      /** Tests only: never split a pass (the 1.1.4 path, for the A/B gates). */
+      /** Never split a pass (the 1.1.4 path): a page's retry after a failure, and the A/B tests. */
       noUnits?: boolean
       /**
        * The page's edit rotation (§3.4.5 priors: tried first). Absent = 0: the 90° test decides.

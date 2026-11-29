@@ -16,6 +16,11 @@ interface Fixture {
   ok: boolean
   failures: string[]
   page: { words: number; digestMatches: boolean; textMatches: boolean }
+  dense?: {
+    digestMatches: boolean
+    textMatches: boolean
+    units: { own: number; helpers: number }
+  }
   heartbeat: {
     tripwire?: { process: number; raster: number; recognize: number }
     tripwireIntact: boolean
@@ -31,6 +36,7 @@ const passing = (): Fixture => ({
   ok: true,
   failures: [],
   page: { words: 116, digestMatches: true, textMatches: true },
+  dense: { digestMatches: true, textMatches: true, units: { own: 2, helpers: 1 } },
   heartbeat: { tripwire: { process: 0, raster: 0, recognize: 0 }, tripwireIntact: true },
   app: { isPackaged: true, ocrEngineInAsar: false },
   child: { stdio: { bytes: 0, lines: 0 } },
@@ -62,6 +68,13 @@ describe('the packaged OCR self-test verdict', () => {
     ['not packaged', (r) => (r.app.isPackaged = false), /^not a packaged build$/],
     ['digest differs', (r) => (r.page.digestMatches = false), /recorded replay exactly/],
     ['text differs', (r) => (r.page.textMatches = false), /recorded replay exactly/],
+    ['dense digest differs', (r) => (r.dense!.digestMatches = false), /^the dense page does not/],
+    ['dense text differs', (r) => (r.dense!.textMatches = false), /^the dense page does not/],
+    [
+      'dense page read whole',
+      (r) => (r.dense!.units = { own: 0, helpers: 0 }),
+      /^the dense page was not split: 0 \+ 0 units/
+    ],
     ['process wire', (r) => (r.heartbeat.tripwire!.process = 1), /^tripwire /],
     ['raster wire', (r) => (r.heartbeat.tripwire!.raster = 1), /^tripwire /],
     ['recognize wire', (r) => (r.heartbeat.tripwire!.recognize = 2), /^tripwire /],
@@ -104,6 +117,15 @@ describe('the packaged OCR self-test verdict', () => {
     const p = selftestProblems(r, ok())
     expect(p).toHaveLength(1)
     expect(p[0]).toMatch(message)
+  })
+
+  it('fails when the app reports no dense page at all', () => {
+    const r = passing()
+    delete r.dense
+    expect(selftestProblems(r, ok())).toEqual([
+      'the dense page does not match its recording exactly',
+      'the dense page was not split: undefined + undefined units read'
+    ])
   })
 
   it('fails on a missing report, a non-zero exit and a signal', () => {

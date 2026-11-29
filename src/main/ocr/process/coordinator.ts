@@ -56,12 +56,14 @@
 // 1.1.5   Units (unit-plan.ts): a recognize thread whose page splits a pass posts the units
 //         (`units`) and its page waits. Each batch's units are placed one at a time: on the page's
 //         own thread (only ever its OWN page's units) and on idle threads (helpers: no page, no
-//         unit), by page rank (focus first), ties to the batch with the fewest units running, at
-//         most n − 1 helpers (n − 2 for a page over 12 MP, so the big page and its helpers stay
-//         within n × PER_WORKER), never more than n threads busy, before any new page starts.
+//         unit), by page rank (focus first; no two pages share one), at most n − 1 helpers (n − 2
+//         for a page over 12 MP, so the big page and its helpers stay within n × PER_WORKER),
+//         never more than n threads busy, before any new page starts.
 //         A helper that dies, OOMs (n halves), errs or hits its unit watchdog is retired and its
-//         unit goes back to the queue; a unit that fails twice fails the page `recognize-crash`.
-//         A unit that fails on the page's own thread fails the page as today. When a page ends
+//         unit goes back to the queue; a unit that fails there twice, or once on the page's own
+//         thread, or a malformed batch, is a recognize failure of the page. A page's retry after
+//         ANY recognize failure is read whole (`noUnits`, the 1.1.4 path), so nothing that only
+//         the layout or a unit's crop provokes can cost a page that reads whole. When a page ends
 //         (cancel, result, failure) its batch is dropped; helpers finish the unit they are reading
 //         and the answer is discarded. A unit counts as a page for the 50-page recycle.
 
@@ -214,6 +216,8 @@ interface Task {
   /** Heap-exhausted outcomes (retried once in a fresh raster thread). */
   heapFailures: number
   recognizeFailures: number
+  /** Read whole, never split: set when a recognition of it failed (recognizeFailure). */
+  noUnits: boolean
   bitmap: ArrayBuffer | null
   raster: { width: number; height: number; dpi: number } | null
   startedAt: number
@@ -417,7 +421,8 @@ export function isThreadOom(err: unknown): boolean {
 /** A live thread with neither a page nor a unit. */
 const idleSlot = (s: RecognizeSlot): boolean => !s.dead && !s.task && !s.unit
 
-const rankLess = (a: [number, number, number], b: [number, number, number]): number =>
+/** Page rank order (`Coordinator.rank`): negative when `a` goes first. Never 0 for two pages. */
+const compareRank = (a: [number, number, number], b: [number, number, number]): number =>
   a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
 
 export class Coordinator {
@@ -445,6 +450,8 @@ export class Coordinator {
   private readonly recognizers: RecognizeSlot[] = []
   /** Split passes waiting for their units, by page. */
   private readonly batches = new Map<Task, UnitBatch>()
+  /** Units read so far, for the heartbeat. */
+  private readonly unitsRead = { own: 0, helpers: 0 }
   /** Session halving from OOM-shaped recognize failures. */
   private localDivisor = 1
   /**
@@ -1072,6 +1079,7 @@ export class Coordinator {
         rasterFailures: 0,
         heapFailures: 0,
         recognizeFailures: 0,
+        noUnits: false,
         bitmap: null,
         raster: null,
         startedAt: 0,
@@ -1192,12 +1200,7 @@ export class Coordinator {
     for (const t of this.tasks) {
       if (t.state !== state || (eligible && !eligible(t))) continue
       const r = this.rank(t)
-      if (
-        !bestRank ||
-        r[0] < bestRank[0] ||
-        (r[0] === bestRank[0] &&
-          (r[1] < bestRank[1] || (r[1] === bestRank[1] && r[2] < bestRank[2])))
-      ) {
+      if (!bestRank || compareRank(r, bestRank) < 0) {
         best = t
         bestRank = r
       }
@@ -1701,7 +1704,7 @@ export class Coordinator {
       dpi: raster.dpi,
       data,
       langs: t.job.langs,
-      ...(this.deps.noUnits ? { noUnits: true } : {})
+      ...(this.deps.noUnits || t.noUnits ? { noUnits: true } : {})
     }
     if (t.phase === 'adaptive' && t.first)
       msg.reuse = { plan: t.first.outcome.plan, recipe: t.first.outcome.recipe }
@@ -1822,6 +1825,7 @@ export class Coordinator {
       slot.watchdog = null
       slot.pages++
       if (m.type === 'unit-result') {
+        this.unitsRead.helpers++
         slot.unit = null
         if (this.liveBatch(b)) {
           b.running.delete(index)
@@ -1847,6 +1851,7 @@ export class Coordinator {
     slot.pages++
     b.running.delete(m.index)
     if (m.type === 'unit-result') {
+      this.unitsRead.own++
       b.hocr[m.index] = m.hocr
       this.unitsDone(b)
     } else this.endPageOnError(slot, t, isOomShaped(m.name, m.message))
@@ -1885,16 +1890,9 @@ export class Coordinator {
       b.queue.unshift(u.index)
       return
     }
-    // Twice: the page fails (its thread, waiting for the units, goes with it).
-    const t = b.task
-    const owner = b.owner
-    this.batches.delete(t)
-    if (owner.watchdog) clearTimeout(owner.watchdog)
-    owner.watchdog = null
-    owner.task = null
-    owner.ownUnit = null
-    this.retireRecognizer(owner)
-    if (this.tasks.has(t) && !this.refuseIfTriaged(t)) this.fail(t, 'failed', 'recognize-crash')
+    // Twice: a recognize failure of the page (its thread, waiting for the units, goes with it).
+    // Any OOM among them has halved n already.
+    this.endPageOnError(b.owner, b.task, false)
   }
 
   private onUnitHang(slot: RecognizeSlot): void {
@@ -1918,9 +1916,7 @@ export class Coordinator {
         (b) => b.queue.length > 0 && this.helpersOf(b) < (b.big ? n - 2 : n - 1)
       )
       if (open.length === 0) return
-      open.sort(
-        (a, b) => rankLess(this.rank(a.task), this.rank(b.task)) || a.running.size - b.running.size
-      )
+      open.sort((a, b) => compareRank(this.rank(a.task), this.rank(b.task)))
       const b = open[0]
       const live = this.recognizers.filter((s) => !s.dead)
       if (live.filter((s) => s.task || s.unit).length >= n) return
@@ -2068,6 +2064,8 @@ export class Coordinator {
     // (PDFium must never render a page whose image the JPX pre-check refused).
     if (this.refuseIfTriaged(t)) return
     t.recognizeFailures++
+    // Whatever failed, the retry is the 1.1.4 read: no layout, no crops, no helpers.
+    t.noUnits = true
     // A crash or OOM on the adaptive pass's bigger raster is not retried (it would render and
     // recognise ~20 MP again): the page keeps its first result (fail).
     if (t.recognizeFailures >= 2 || t.phase === 'adaptive')
@@ -2209,7 +2207,8 @@ export class Coordinator {
       rss: Math.max(0, Math.round(this.deps.rss())),
       threads: { raster: this.raster ? 1 : 0, recognize: this.recognizers.length },
       pending: this.tasks.size,
-      concurrency: this.concurrency()
+      concurrency: this.concurrency(),
+      units: { ...this.unitsRead }
     }
     this.toParent({ heartbeat: hb })
   }

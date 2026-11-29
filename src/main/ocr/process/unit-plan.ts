@@ -13,6 +13,14 @@
 // other block. Units are read with PSM 6 (one uniform block): a one-line heading crop read with
 // PSM 3 can come back empty [measured, lane speed E2].
 //
+// PSM 6 reads every mark in its crop, where PSM 3's layout leaves marks beside the text (change
+// bars) out of the lines. So a crop keeps, on each row, only what lies within that row's line box
+// (± lineMargin): beside it is white (`unitImage`). [measured: first pass, 68 split pages (13 dense
+// layouts and degradations, 3 fonts, seeds 1-2), stray-mark words / mean CER / pages whose CER is
+// over the whole read's by 0.0005: whole read 36 / .00091 / -, plain crops 68 / .00097 / 5, with a
+// 6 px margin 36 / .00092 / 0, with 2 px 36 / .00094 / 1. Pages with large initials lose a little of
+// what plain crops had gained: mean CER .00206 before, .00234 now, .00229 whole.]
+//
 // The page is NOT split (null: one ordinary PSM 3 read, reusing the layout) when:
 // - any block is not horizontal text Tesseract reads line by line: tables, vertical text,
 //   equations, and also rules, pictures and noise blocks. This is a deliberate limit: a dense page
@@ -113,6 +121,8 @@ export function validSpan(s: UnitSpan, byteLength: number): boolean {
 export interface Unit {
   /** The crop in the OCR copy's pixels (x1/y1 exclusive). */
   box: PxBox
+  /** Its text lines, in the copy's pixels: what `unitImage` keeps of the crop. */
+  lines: LayoutBox[]
   /** Σ lineWork of its lines. */
   work: number
 }
@@ -142,8 +152,10 @@ export const UNIT_TUNING = {
   minBlockWork: 2000,
   /** At most this many units, and at most this many blocks on a page that is split. */
   maxUnits: 12,
-  /** White margin around each crop (clipped against the image and the other blocks). */
-  pad: 16
+  /** Margin around each crop (clipped against the image and the other blocks). */
+  pad: 16,
+  /** What `unitImage` keeps of the page left and right of a line's box (px). */
+  lineMargin: 6
 } as const
 
 /** A line's work: its length in line heights × 36 (≈ chars × 18), independent of the DPI. */
@@ -258,7 +270,11 @@ export function planUnits(blocks: readonly LayoutBlock[], img: Gray): Unit[] | n
         if (intersects(box, o)) return null
       }
       if (box.x1 <= box.x0 || box.y1 <= box.y0) return null
-      units.push({ box, work: cum[upto] - (prev >= 0 ? cum[prev] : 0) })
+      units.push({
+        box,
+        lines: b.lines.slice(prev + 1, upto + 1),
+        work: cum[upto] - (prev >= 0 ? cum[prev] : 0)
+      })
       prev = upto
       y0 = y1
     }
@@ -266,13 +282,47 @@ export function planUnits(blocks: readonly LayoutBlock[], img: Gray): Unit[] | n
   return units.length >= 2 ? units : null
 }
 
-/** A copy of `b` of `img` (rows packed), into `out` at `offset` when given. */
-export function cropGray(img: Gray, b: PxBox, out?: Uint8Array, offset = 0): Gray {
+/**
+ * The pixels a unit is read from (rows packed), into `out` at `offset` when given: the crop, white
+ * on each row outside the line the row belongs to (± lineMargin). A row belongs to the line(s) it
+ * crosses, or else to the nearest (both, when halfway), so accents and descenders beyond a line's
+ * box are kept. The only place a unit's pixels are made: the thread link, the in-order driver and
+ * the replay records all read exactly these.
+ */
+export function unitImage(
+  img: Gray,
+  unit: Pick<Unit, 'box' | 'lines'>,
+  out?: Uint8Array,
+  offset = 0
+): Gray {
+  const b = unit.box
   const w = b.x1 - b.x0
   const h = b.y1 - b.y0
   const d = out ? out.subarray(offset, offset + w * h) : new Uint8Array(w * h)
-  for (let y = 0; y < h; y++)
-    d.set(img.data.subarray((b.y0 + y) * img.width + b.x0, (b.y0 + y) * img.width + b.x1), y * w)
+  d.fill(255)
+  for (let y = b.y0; y < b.y1; y++) {
+    let best = Infinity
+    let x0 = b.x0
+    let x1 = b.x1
+    for (const l of unit.lines) {
+      const dist = y < l.y0 ? l.y0 - y : y >= l.y1 ? y - l.y1 + 1 : 0
+      if (dist < best) {
+        best = dist
+        x0 = l.x0
+        x1 = l.x1
+      } else if (dist === best) {
+        x0 = Math.min(x0, l.x0)
+        x1 = Math.max(x1, l.x1)
+      }
+    }
+    const from = Math.max(b.x0, x0 - UNIT_TUNING.lineMargin)
+    const to = Math.min(b.x1, x1 + UNIT_TUNING.lineMargin)
+    if (from < to)
+      d.set(
+        img.data.subarray(y * img.width + from, y * img.width + to),
+        (y - b.y0) * w + from - b.x0
+      )
+  }
   return { width: w, height: h, data: d }
 }
 

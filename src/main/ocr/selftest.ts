@@ -2,8 +2,10 @@
 // port into the real utility process: open the embedded clean300 scan, triage it with PDFium in the
 // raster thread (it must be `scanned`), render it, recognise it with the real engine from
 // resources/ocr, and require the packed result (stamped with triage's class) to match the recorded
-// replay exactly (selftest-fixture.ts), then check every tripwire counter is 0. The shortcut check
-// and the crash phase below run alongside it, on all three OSes in CI.
+// replay exactly (selftest-fixture.ts). Then the same for the dense page, whose pass is split into
+// units (1.1.5): exactly the recorded number must have been read, some of them by helper threads
+// when the machine allows two threads or more. Then check every tripwire counter is 0. The shortcut
+// check and the crash phase below run alongside it, on all three OSes in CI.
 //
 // This file is the session logic only (no Electron import), so it also runs in vitest against the
 // coordinator; host.ts `runOcrSelftest` wires it to the packaged app and writes the report.
@@ -22,7 +24,7 @@ import {
   type TripwireSelfCheck
 } from '../../shared/ocr/protocol'
 import { unpack, type PackedOcrPage } from '../../shared/ocr/types'
-import { SELFTEST, selftestPdf } from './selftest-fixture'
+import { SELFTEST, SELFTEST_DENSE, selftestPdf, type SelftestFixture } from './selftest-fixture'
 import {
   BACKOFF_MS,
   LIVENESS_MS,
@@ -84,6 +86,13 @@ export interface SelftestPageSummary {
   pageClass: string | null
 }
 
+export interface SelftestDenseSummary extends SelftestPageSummary {
+  /** Units read during this phase: by the page's own thread and by helpers. */
+  units: { own: number; helpers: number }
+  /** The recognize threads the machine allowed before and after it (no helper runs at 1). */
+  concurrency: { before: number; after: number }
+}
+
 /** What the report carries about the page's triage (never its native words). */
 export interface SelftestTriageSummary {
   pageClass: string | null
@@ -119,6 +128,8 @@ export interface SelftestReport {
   /** What triage said about the page (it runs first, as the renderer would run it). */
   triage: SelftestTriageSummary | null
   page: SelftestPageSummary | null
+  /** The dense page, and who read its units. */
+  dense: SelftestDenseSummary | null
   jobDone: { done: number; failed: number; cancelled: boolean } | null
   heartbeat: Heartbeat | null
   /** Every message the "renderer" received passed the protocol validator. */
@@ -168,7 +179,7 @@ export function childTripwireFailures(
 }
 const STEP_TIMEOUT_MS = 60_000
 
-function summarise(p: PageResult): SelftestPageSummary {
+function summarise(p: PageResult, f: SelftestFixture): SelftestPageSummary {
   const rec = p.recognition
   const digest = rec ? packedDigest(rec) : null
   const s: SelftestPageSummary = {
@@ -177,13 +188,32 @@ function summarise(p: PageResult): SelftestPageSummary {
     raster: p.raster,
     words: rec ? rec.wordOff.length - 1 : 0,
     digest,
-    digestMatches: digest === SELFTEST.expected.digest,
-    textMatches: !!rec && packedCopyText(rec) === SELFTEST.expected.text,
+    digestMatches: digest === f.expected.digest,
+    textMatches: !!rec && packedCopyText(rec) === f.expected.text,
     meanConfCal: rec?.meanConfCal ?? null,
     pageClass: rec?.pageClass ?? null
   }
   if (p.reason) s.reason = p.reason
   return s
+}
+
+/**
+ * What is wrong with the dense page's result ([] = nothing). With two threads or more a helper
+ * always reads a unit: three units or more means two are queued while the page's own thread reads
+ * the first, which is when the coordinator starts a helper (placeUnits). With one thread the page's
+ * own reads them all. `concurrency` follows the memory available, so both readings must allow it.
+ */
+export function denseFailures(d: SelftestDenseSummary): string[] {
+  const e = SELFTEST_DENSE.expected
+  const out: string[] = []
+  if (d.status !== e.status) out.push(`dense page: status ${d.status} (${d.reason ?? '-'})`)
+  if (!d.digestMatches || !d.textMatches) out.push('dense page: differs from the recorded replay')
+  const { own, helpers } = d.units
+  if (own + helpers !== e.units)
+    out.push(`dense page: ${own} + ${helpers} units read, expected ${e.units} in all`)
+  if (helpers === 0 && Math.min(d.concurrency.before, d.concurrency.after) >= 2)
+    out.push(`dense page: no helper read a unit (concurrency ${d.concurrency.after})`)
+  return out
 }
 
 /**
@@ -282,6 +312,7 @@ export async function selftestSession(
   let opened: SelftestReport['opened'] = null
   let triage: SelftestTriageSummary | null = null
   let page: SelftestPageSummary | null = null
+  let dense: SelftestDenseSummary | null = null
   let jobDone: SelftestReport['jobDone'] = null
   let hb: Heartbeat | null = null
   try {
@@ -335,7 +366,7 @@ export async function selftestSession(
     } else throw new Error(`recognize failed: ${errorOf(done)}`)
     const r = received.find((m) => 'result' in m)
     const result: PageResult | null = r && 'result' in r ? r.result.page : null
-    page = result ? summarise(result) : null
+    page = result ? summarise(result, SELFTEST) : null
 
     const w = Math.round((SELFTEST.page.width * SELFTEST_DPI) / 72)
     const h = Math.round((SELFTEST.page.height * SELFTEST_DPI) / 72)
@@ -354,9 +385,52 @@ export async function selftestSession(
       if (!page.textMatches) failures.push('recognised text differs from the recorded replay')
     }
 
+    // The dense page: its units cross between real threads in this runtime.
+    const before = await unlessAborted(heartbeat())
+    t = now()
+    const src = 'selftest-dense'
+    send({ open: { src, bytes: selftestPdf(SELFTEST_DENSE) } })
+    const od = await wait(
+      'the dense page to open',
+      (m) => ('opened' in m && m.opened.src === src) || 'error' in m
+    )
+    if (!('opened' in od)) throw new Error(`dense page: open failed: ${errorOf(od)}`)
+    send({ triage: { src, pages: [0] } })
+    const td = await wait(
+      'the dense page’s triage',
+      (m) => ('triaged' in m && m.triaged.src === src && m.triaged.done) || 'error' in m
+    )
+    if (!('triaged' in td)) throw new Error(`dense page: triage failed: ${errorOf(td)}`)
+    send({
+      recognize: {
+        jobId: src,
+        src,
+        pages: [{ index: 0, userUnit: 1, ...SELFTEST_DENSE.page }],
+        opts: { langs: SELFTEST_DENSE.langs, renderDpi: SELFTEST_DENSE.dpi }
+      }
+    })
+    const dd = await wait(
+      'the dense page',
+      (m) => ('jobDone' in m && m.jobDone.jobId === src) || 'error' in m
+    )
+    if (!('jobDone' in dd)) throw new Error(`dense page: recognize failed: ${errorOf(dd)}`)
+    timingsMs.dense = now() - t
+
     t = now()
     hb = await unlessAborted(heartbeat())
     timingsMs.heartbeat = now() - t
+    const rd = received.find((m) => 'result' in m && m.result.jobId === src)
+    if (rd && 'result' in rd) {
+      dense = {
+        ...summarise(rd.result.page, SELFTEST_DENSE),
+        units: {
+          own: hb.units.own - before.units.own,
+          helpers: hb.units.helpers - before.units.helpers
+        },
+        concurrency: { before: before.concurrency, after: hb.concurrency }
+      }
+      failures.push(...denseFailures(dense))
+    } else failures.push('dense page: no result')
     const tw = hb.tripwire
     if (tw.process !== 0 || tw.raster !== 0 || tw.recognize !== 0)
       failures.push(`network tripwire fired: ${JSON.stringify(tw)}`)
@@ -376,6 +450,7 @@ export async function selftestSession(
     opened,
     triage,
     page,
+    dense,
     jobDone,
     heartbeat: hb,
     messagesValid,
