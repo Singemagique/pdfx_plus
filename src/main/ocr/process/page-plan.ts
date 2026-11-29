@@ -9,7 +9,6 @@ import { fitRaster, type PixelCaps, type TriagePage } from '../../../shared/ocr/
 import { FPDF_RENDER_NO_SMOOTHIMAGE, RENDER_FLAGS } from './raster-core'
 import {
   ADAPTIVE_MAX_DPI,
-  charCount,
   passScore,
   type AdaptiveRequest,
   type RecognizeOutcome
@@ -66,40 +65,9 @@ export function adaptiveRender(
   return fit
 }
 
-/**
- * When the page is noisy (at least `specksPerInk` specks per ink component) and the first read is
- * already good (char-weighted mean raw confidence ≥ `rawMean`), the adaptive read must score more
- * than `lead` times as much: on noisy print a bigger raster often scores a fraction of a percent
- * higher and reads worse. Anywhere else any lead wins, as before: on clean fax print (at most 0.12
- * specks per ink component) the small leads are real gains.
- *
- * [measured: 6 pt strips and Letter pages with 12 kinds of damage (noise, fax, low resolution, blur,
- * JPEG), up to 3 fonts. `rawMean` and `lead` were chosen on seeds 1-10: of 169 pages that got an
- * adaptive read, any lead keeps 27 that read better (by CER) and 24 that read worse; this rule keeps
- * 20 and 0. `specksPerInk` came later, after a sweep showed the rule without it cost clean fax pages
- * .0004 of recall: clean fax has at most 0.12, the noisy presets 0.27 or more, and it changes no
- * choice on seeds 1-10. On seeds used for neither (301-310 strips, 301-304 Letter pages split and
- * whole; 168 adaptive reads): any lead keeps 32 better and 31 worse, the rule 16 and 2; mean recall
- * .97442 to .97659, mean CER .01617 to .01551; clean fax unchanged. The cost is the small true gains
- * it turns down on print that is both noisy and well read. On those seeds the CER of low-resolution
- * noisy print rose by .0003 (its recall rose too, by .0014), and the recall of lightly noisy strips
- * fell by .0002 (their CER fell too, by .0001). Synthetic pages only.]
- */
-export const KEEP_ADAPTIVE = { specksPerInk: 0.2, rawMean: 88, lead: 1.02 } as const
-
-/**
- * Keep the adaptive result only when it scores higher (Σ conf × chars, §3.4.5), and clearly higher
- * when the page is noisy and its first read good (KEEP_ADAPTIVE): between two good reads of a noisy
- * page a small lead says nothing. The same rule for split and whole pages: splitting moves a score
- * by ~0.2%, which must not be what decides there.
- */
+/** Keep the adaptive result only when it scores higher (Σ conf × chars, §3.4.5). */
 export function keepAdaptive(first: RecognizeOutcome, second: RecognizeOutcome): boolean {
-  const score = passScore(first.raw)
-  const { specks, ink } = first.stats
-  const clearLead =
-    specks >= KEEP_ADAPTIVE.specksPerInk * ink &&
-    score >= KEEP_ADAPTIVE.rawMean * charCount(first.raw)
-  return passScore(second.raw) > score * (clearLead ? KEEP_ADAPTIVE.lead : 1)
+  return passScore(second.raw) > passScore(first.raw)
 }
 
 /** The affine from a result's OCR-copy pixels to the overlay frame (pt, bottom-left origin). */

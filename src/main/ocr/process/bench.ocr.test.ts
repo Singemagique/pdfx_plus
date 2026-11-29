@@ -12,11 +12,11 @@
 //              (budget.ts `concurrency`, as the app computes it), so a split page's units run on
 //              the helpers the app would give it. Each page is a request to its result; the first
 //              job is also reported cold (threads spawned and engines built inside it). Plus
-//              smallprint6pt-letter on the 1.1.4 path (`:no-units`, the same VM) for the A/B.
+//              smallprint6pt-letter read whole (`:no-units`, the same VM) for the A/B.
 //              Blocking on the Windows runner only: letter10pt median ≤ 6 s at both n,
 //              smallprint6pt-letter median ≤ 16 s at n = 1.
 //   ab         the units A/B (1.1.5, unit-plan.ts): the dense presets × seeds × fonts through the
-//              whole pipeline twice, split and on the 1.1.4 path (`noUnits`), scored against the
+//              whole pipeline twice, split and read whole (`noUnits`), scored against the
 //              ground truth: means per preset for both, whether the adaptive pass ran and was kept
 //              under each, the units per pass, and the calibration error (ECE, TESS_CALIBRATION) of the
 //              split pages' word confidences against the same pages read whole. Reported.
@@ -371,7 +371,7 @@ describe.runIf(on('sweep') || on('ab'))('tier 2: sweep and the units A/B', () =>
   )
 
   it.runIf(on('ab'))(
-    'units A/B: dense pages split vs read whole (the 1.1.4 path)',
+    'units A/B: dense pages split vs read whole',
     async () => {
       const jobs: { preset: string; seed: number; font: FontId }[] = []
       for (const preset of AB_PRESETS)
@@ -459,10 +459,8 @@ describe.runIf(on('sweep') || on('ab'))('tier 2: sweep and the units A/B', () =>
             ])
           ),
           // Pages where only one of the two reads RAN the adaptive pass, and pages where they KEPT
-          // different passes. Splitting moves a first read's score a little (Times seed 15, noisy:
-          // 1,452,864 split, 1,455,213 whole, both recall 0.995), which once decided against an
-          // adaptive read of 1,453,021 (recall 0.966). On a noisy page keepAdaptive now wants a
-          // clear lead over a good first read, split or whole, so a flip here should be rare.
+          // different passes. Splitting moves a first read's score a little, and the adaptive read
+          // is kept on any higher score (page-plan.ts keepAdaptive), so a small move can decide it.
           adaptiveFlips: pr.filter((r) => r.units.adaptiveRan !== r.whole.adaptiveRan).length,
           keptFlips: pr.filter((r) => r.units.kept !== r.whole.kept).length
         }

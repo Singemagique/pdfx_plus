@@ -7,7 +7,6 @@ import { applyAffine } from '../../../shared/ocr/preprocess/geometry'
 import { PIXEL_CAPS } from '../../../shared/ocr/triage'
 import { outcomeOf } from '../test-utils/fake-threads'
 import {
-  KEEP_ADAPTIVE,
   NO_SMOOTH_MAX_SCALE,
   adaptiveRender,
   keepAdaptive,
@@ -81,41 +80,10 @@ describe('adaptiveRender (§3.4.3)', () => {
 })
 
 describe('keepAdaptive and overlayAffine', () => {
-  /** A first read of a page with `specks` specks per 1000 ink components (default: noisy). */
-  const keep = (first: RawOcr, second: RawOcr, specks = 1000): boolean => {
-    const a = outcomeOf(first)
-    return keepAdaptive({ ...a, stats: { ...a.stats, specks, ink: 1000 } }, outcomeOf(second))
-  }
-
   it('keeps the adaptive result only when it scores higher (Σ conf × chars)', () => {
-    expect(keep(raw(80), raw(90))).toBe(true)
-    expect(keep(raw(90), raw(80))).toBe(false)
-    expect(keep(raw(90), raw(90))).toBe(false)
-  })
-
-  it('on a noisy page, after a good first read only a clear lead keeps it; after a poor one, any lead', () => {
-    const { rawMean, lead } = KEEP_ADAPTIVE
-    // Good: at the threshold and above. More words at the same confidence count as a lead too.
-    for (const conf of [rawMean, 92]) {
-      expect(keep(raw(conf), raw(conf * lead))).toBe(false)
-      expect(keep(raw(conf), raw(conf * lead + 0.1))).toBe(true)
-      expect(keep(raw(conf, 100), raw(conf, 101))).toBe(false)
-      expect(keep(raw(conf, 100), raw(conf, 103))).toBe(true)
-    }
-    // Poor: just under the threshold, where the adaptive read is the one that rescues the page.
-    expect(keep(raw(rawMean - 0.1), raw(rawMean))).toBe(true)
-    expect(keep(raw(60, 100), raw(60, 101))).toBe(true)
-    // Nothing read at all the first time: any reading wins, and nothing never does.
-    expect(keep(raw(0, 0), raw(40, 1))).toBe(true)
-    expect(keep(raw(0, 0), raw(0, 0))).toBe(false)
-  })
-
-  it('on a clean page (clean fax print too) any lead keeps it, however good the first read', () => {
-    const { specksPerInk } = KEEP_ADAPTIVE
-    const limit = specksPerInk * 1000
-    for (const specks of [0, 120, limit - 1]) expect(keep(raw(94), raw(94.1), specks)).toBe(true)
-    expect(keep(raw(94), raw(94), 0)).toBe(false)
-    for (const specks of [limit, 270]) expect(keep(raw(94), raw(94.1), specks)).toBe(false)
+    expect(keepAdaptive(outcomeOf(raw(80)), outcomeOf(raw(90)))).toBe(true)
+    expect(keepAdaptive(outcomeOf(raw(90)), outcomeOf(raw(80)))).toBe(false)
+    expect(keepAdaptive(outcomeOf(raw(90)), outcomeOf(raw(90)))).toBe(false)
   })
 
   it('composes the copy → raster map with raster px → overlay pt', () => {
