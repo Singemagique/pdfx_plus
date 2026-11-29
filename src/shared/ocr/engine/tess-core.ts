@@ -11,7 +11,7 @@
 //   the fetch/wasmBinary path only.
 // - Input is a binary P5 PGM read by Leptonica's PNM reader; the core links no other image codec.
 //   `SetImageFile(1, 0)` returns false when no 8-bit image was set (unreadable or refused /input):
-//   that is TessError('params'), never the OOM path below, unless an allocation failed meanwhile.
+//   `recognize` fails with 'params' then, or OOM-shaped when an allocation failed meanwhile.
 // - The page layout crosses as plain ints (`AnalyseLayout`, `LayoutValue`): no Tesseract object or
 //   pointer reaches JavaScript, so there is none to free here and no null wrapper to trap on.
 // - `debug_file=/dev/null` after Init alone silences tprintf; it is set before AND after Init (the
@@ -264,9 +264,12 @@ export interface Tess {
   recognize(img: GrayImage, params: TessParams): TessRecognition
   /**
    * AnalyseLayout on `img` with `params` (the pass's PSM): its blocks and text lines, in reading
-   * order; null when Tesseract returned no layout (no blocks, or it failed: nothing to reuse then).
+   * order. Null when there is no layout to use: Tesseract returned none (no blocks, or it failed),
+   * the image was refused, or an allocation failed on the way (blocks, and so text, may be missing).
+   * The engine is fine then: `recognize` reads the page whole and decides what a real failure is,
+   * so a failed layout never costs the thread or an attempt that reading the page would not have.
    * The image and its layout stay loaded for `recognizeLaidOut` (the PGM file itself is unlinked).
-   * Throws TessError.
+   * Throws TessError when the engine traps, quits, or returns a malformed layout.
    */
   layout(img: GrayImage, params: TessParams): LayoutBlock[] | null
   /**
@@ -447,20 +450,13 @@ export async function createTess(deps: TessCoreDeps, langs: readonly string[]): 
   // the op it ended with.
   let op = 0
   let laidOutAt = -1
-  /**
-   * Set the parameters and load the image (inside `call`). A refused image is a `params` error, or
-   * OOM-shaped when an allocation failed while it was read.
-   */
-  const setImage = (pgm: Uint8Array, params: TessParams): void => {
-    const mark = ring.mark()
+  /** Set the parameters and load the image (inside `call`); false: the image was refused. */
+  const setImage = (pgm: Uint8Array, params: TessParams): boolean => {
     for (const [k, v] of Object.entries(params))
       if (!api.SetVariable(k, String(v))) throw new TessError('params', `${k} rejected`)
     m.FS.writeFile('/input', pgm)
     try {
-      if (!api.SetImageFile(1, 0)) {
-        const kind = allocFailed(ring.since(mark)) ? 'oom' : 'params'
-        throw new TessError(kind, 'input image rejected')
-      }
+      return api.SetImageFile(1, 0)
     } finally {
       try {
         m.FS.unlink('/input')
@@ -471,13 +467,17 @@ export async function createTess(deps: TessCoreDeps, langs: readonly string[]): 
   }
   /**
    * `load` the image (absent: whatever the API holds), Recognize, then its hOCR (rc ≠ 0 and empty
-   * hOCR are failures). One `call`: a malloc failure printed while loading still makes an abort in
+   * hOCR are failures). A refused image is a `params` error, or OOM-shaped when an allocation
+   * failed while it was read. One `call`: a malloc failure printed while loading still makes an abort in
    * Recognize OOM-shaped.
    */
-  const recognizeLoaded = (load?: () => void): TessRecognition => {
+  const recognizeLoaded = (load?: () => boolean): TessRecognition => {
     const mark = ring.mark()
     const hocr = call(() => {
-      load?.()
+      if (load && !load()) {
+        const kind = allocFailed(ring.since(mark)) ? 'oom' : 'params'
+        throw new TessError(kind, 'input image rejected')
+      }
       const r = api.Recognize(null)
       const out = r === 0 ? api.GetHOCRText(0) : ''
       if (r !== 0) {
@@ -516,11 +516,10 @@ export async function createTess(deps: TessCoreDeps, langs: readonly string[]): 
       const pgm = encodePgm(img)
       const mark = ring.mark()
       const out = call((): LayoutBlock[] | null => {
-        setImage(pgm, params)
+        if (!setImage(pgm, params)) return null
         const rows = api.AnalyseLayout()
-        // Such a layout may be missing blocks, and a missing one would be missing text.
-        if (allocFailed(ring.since(mark))) throw new TessError('oom', 'allocation failed in layout')
-        return rows < 0 ? null : readLayout(api, rows, img.width, img.height)
+        if (rows < 0 || allocFailed(ring.since(mark))) return null
+        return readLayout(api, rows, img.width, img.height)
       })
       // A page without a layout is recognised afresh, never "reused".
       if (out !== null) laidOutAt = op

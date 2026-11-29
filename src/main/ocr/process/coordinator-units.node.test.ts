@@ -3,7 +3,8 @@
 // n − 1, n − 2 for a big page), a helper that dies or hangs gives its unit back, a unit that keeps
 // failing is a failure of the page, whose retry is read whole (never split), cancel lets a helper
 // finish and discards its answer, a thread reading a unit is never shed or handed a page, and units
-// count towards the recycle.
+// count towards the recycle. A page triage refuses never has its units read, and the user's own
+// language files come and go while other pages' units are being read.
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -17,14 +18,18 @@ import {
   harness,
   recognized,
   settle,
+  triaged,
   unitRead,
   unitsOf,
   type FakeRecognizer,
   type Harness,
   type HarnessOptions,
+  type RecognizeMsg,
   type UnitMsg
 } from '../test-utils/fake-threads'
-import type { FromRecognize } from './thread-messages'
+import { ENGINE_DATA } from './engine-manifest'
+import type { FromRaster, FromRecognize } from './thread-messages'
+import { UNIT_LANGS } from './unit-plan'
 
 const PAGE = { userUnit: 1, width: 612, height: 792 }
 
@@ -631,6 +636,174 @@ describe('units: failures', () => {
       expect(h.recognizers.flatMap((r) => r.units)).toHaveLength(0)
       expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
     }
+  })
+})
+
+describe('units: pages triage refuses', () => {
+  const refuseAll: HarnessOptions['rasterTriage'] = (msg, thread) => {
+    const m = triaged(msg, thread) as Extract<FromRaster, { type: 'triaged' }>
+    const pages = m.pages.map((p) => ({
+      ...p,
+      pageClass: 'protected' as const,
+      renderDpi: null,
+      raster: null
+    }))
+    return { ...m, pages }
+  }
+
+  it('a verdict that arrives while the page is laid out: none of its units is read', async () => {
+    const page: { msg: RecognizeMsg; t: FakeRecognizer }[] = []
+    const { h, port } = await start({
+      threads: 3,
+      rasterTriage: refuseAll,
+      recognize: (msg, t) => {
+        page.push({ msg, t })
+        return 'hang'
+      }
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(60)
+    port.send({ triage: { src: 'a', pages: [0] } })
+    await settle(60)
+    expect(results(port)).toEqual([])
+    page[0].t.reply(unitsOf(page[0].msg, 6))
+    await settle(60)
+    expect(h.recognizers.flatMap((r) => r.units)).toEqual([])
+    expect(results(port).map((r) => r.page.status)).toEqual(['skipped-protected'])
+    // The thread cannot resume without its units, and the page is not tried again.
+    expect(page[0].t.terminated).toBe(true)
+    expect(page).toHaveLength(1)
+  })
+
+  it('a verdict that arrives while its units are read: no other unit of it starts', async () => {
+    const held: Held[] = []
+    const { h, c, port } = await start({
+      threads: 3,
+      rasterTriage: refuseAll,
+      recognize: splitting(6),
+      unit: (msg, thread) => {
+        held.push({ msg, thread })
+        return 'hang'
+      }
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(60)
+    expect(held.map((x) => x.msg.index)).toEqual([0, 1, 2])
+    const owner = h.recognizers[0]
+    port.send({ triage: { src: 'a', pages: [0] } })
+    await settle(60)
+    expect(results(port).map((r) => r.page.status)).toEqual(['skipped-protected'])
+    expect(owner.terminated).toBe(true)
+    // The helpers finish what they were reading, the answers go nowhere, and both are kept.
+    for (const x of held.slice(1)) x.thread.reply(unitRead(x.msg, x.thread))
+    await settle(60)
+    expect(held).toHaveLength(3)
+    expect(h.recognizers.slice(1).map((r) => r.terminated)).toEqual([false, false])
+    expect(c.snapshot()).toMatchObject({ unitsRunning: 0, helpers: 0, recognizing: 0 })
+    expect(results(port)).toHaveLength(1)
+  })
+})
+
+describe('units and the user’s own language files', () => {
+  const CODE = 'qab_cdef'
+  const FILE =
+    process.platform === 'win32'
+      ? 'C:\\u\\tessdata-user\\qab_cdef.traineddata'
+      : '/u/tessdata-user/qab_cdef.traineddata'
+  const userFile = (bytes: number): object => ({
+    languages: {
+      tessdata: { [CODE]: FILE },
+      userData: { [CODE]: { bytes, sha256: 'a'.repeat(64) } }
+    }
+  })
+  const withUserFiles = async (
+    opts: HarnessOptions,
+    system?: Harness['deps']['system']
+  ): Promise<{ h: Harness; c: Coordinator; port: FakePort }> => {
+    const h = harness(opts)
+    h.deps.loadLanguage = async (_l, _p, user) => ({
+      data: new SharedArrayBuffer(8),
+      sha256: user!.sha256
+    })
+    if (system) h.deps.system = system
+    const c = new Coordinator(h.deps)
+    live.push(c)
+    h.parent.send(INIT)
+    const port = new FakePort()
+    h.parent.send({ port: {} }, [port])
+    await settle()
+    await open(port, 'a')
+    return { h, c, port }
+  }
+  const recognizeIn = (port: FakePort, jobId: string, langs: string[], index: number): void =>
+    port.send({
+      recognize: {
+        jobId,
+        src: 'a',
+        pages: [{ index, ...PAGE }],
+        opts: { langs, renderDpi: 72 }
+      }
+    })
+
+  it('only bundled languages are split: remove-data can never end a waiting page’s engine', () => {
+    expect(UNIT_LANGS.size).toBeGreaterThan(0)
+    for (const l of UNIT_LANGS) expect(Object.hasOwn(ENGINE_DATA, l), l).toBe(true)
+  })
+
+  it('removing a file while units run: every thread drops it, the units keep their language', async () => {
+    const held: Held[] = []
+    const { h, port } = await withUserFiles({
+      threads: 2,
+      recognize: (m, t) => (m.langs.includes(CODE) ? recognized(m, t) : unitsOf(m, 4)),
+      unit: (msg, thread) => {
+        held.push({ msg, thread })
+        return 'hang'
+      }
+    })
+    h.parent.send(userFile(4096))
+    await settle(60)
+    // Two pages in the user's language leave two threads holding that file's engine; one then
+    // reads the English page, the other helps it.
+    recognizeIn(port, 'u1', [CODE], 1)
+    recognizeIn(port, 'u2', [CODE], 2)
+    await settle(80)
+    recognize(port, 'j', 'a', [0])
+    await settle(80)
+    expect(h.recognizers).toHaveLength(2)
+    expect(held.map((x) => x.msg.index)).toEqual([0, 1])
+    h.parent.send({ languages: { tessdata: {} } })
+    await settle(40)
+    for (const r of h.recognizers) expect(r.removedData).toEqual([[CODE]])
+    // A page asking for the removed file ends; the split page goes on, in its own language only.
+    recognizeIn(port, 'gone', [CODE], 3)
+    for (let i = 0; i < 4; i++) {
+      held[i].thread.reply(unitRead(held[i].msg, held[i].thread))
+      await settle(40)
+    }
+    expect(held.map((x) => x.msg.langs)).toEqual([['eng'], ['eng'], ['eng'], ['eng']])
+    const status = (job: string): string | undefined =>
+      results(port).find((r) => r.jobId === job)?.page.status
+    expect(['u1', 'u2', 'j', 'gone'].map(status)).toEqual(['ok', 'ok', 'ok', 'needs-language'])
+    expect(h.recognizers.map((r) => r.terminated)).toEqual([false, false])
+  })
+
+  it('a large file lowers n, and with it the helpers', async () => {
+    const helpers = async (bytes: number | null): Promise<number> => {
+      const { h, c, port } = await withUserFiles(
+        { recognize: splitting(8), unit: () => 'hang' },
+        () => ({ totalmem: 8 * 2 ** 30, availableMemory: 4 * 2 ** 30, cpus: 8 })
+      )
+      if (bytes !== null) h.parent.send(userFile(bytes))
+      await settle(60)
+      recognize(port, 'j', 'a', [0])
+      await settle(80)
+      const s = c.snapshot()
+      expect(s.helpers).toBe(s.concurrency - 1)
+      return s.helpers
+    }
+    expect(await helpers(90 * 2 ** 20)).toBeLessThan(await helpers(null))
   })
 })
 

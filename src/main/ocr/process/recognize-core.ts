@@ -105,7 +105,7 @@ export function describeRecognizeError(e: unknown): { name: string; message: str
 
 export interface RecognizeEngine {
   recognize(img: GrayImage, params: TessParams): { hocr: string }
-  /** AnalyseLayout (tess-core `layout`); without it no pass is ever split. */
+  /** AnalyseLayout (tess-core `layout`; null: read whole); without it no pass is ever split. */
   layout?(img: GrayImage, params: TessParams): LayoutBlock[] | null
   /** Recognize reusing the layout of the call just before (tess-core `recognizeLaidOut`). */
   recognizeLaidOut?(): { hocr: string }

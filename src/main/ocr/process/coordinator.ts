@@ -54,11 +54,12 @@
 //         language it needs is still being checked, and new data reaches running threads with an
 //         `add-data` message.
 // 1.1.5   Units (unit-plan.ts): a recognize thread whose page splits a pass posts the units
-//         (`units`) and its page waits. Each batch's units are placed one at a time: on the page's
-//         own thread (only ever its OWN page's units) and on idle threads (helpers: no page, no
-//         unit), by page rank (focus first; no two pages share one), at most n − 1 helpers (n − 2
-//         for a page over 12 MP, so the big page and its helpers stay within n × PER_WORKER),
-//         never more than n threads busy, before any new page starts.
+//         (`units`) and its page waits. A page triage has refused by then, or refuses while it
+//         waits, ends at once: no more of its units are read. Each batch's units are placed one at
+//         a time: on the page's own thread (only ever its OWN page's units) and on idle threads
+//         (helpers: no page, no unit), by page rank (focus first; no two pages share one), at most
+//         n − 1 helpers (n − 2 for a page over 12 MP, so the big page and its helpers stay within
+//         n × PER_WORKER), never more than n threads busy, before any new page starts.
 //         A helper that dies, OOMs (n halves), errs or hits its unit watchdog is retired and its
 //         unit goes back to the queue; a unit that fails there twice, or once on the page's own
 //         thread, or a malformed batch, is a recognize failure of the page. A page's retry after
@@ -1016,7 +1017,8 @@ export class Coordinator {
    * Keep what triage said about `pages` of `src`, and answer any page of it already waiting to be
    * rendered or recognised that triage refuses (a recognize request can arrive before triage has
    * answered, and renders go ahead of triage). A page already at a recognize thread is checked
-   * when its result comes back.
+   * when its result comes back, or when it splits a pass; if it has already split one, none of its
+   * units is read after this.
    */
   private noteTriaged(src: string, pages: TriagePage[]): void {
     const source = this.sources.get(src)
@@ -1035,9 +1037,11 @@ export class Coordinator {
       if (p.failure) v.failure = p.failure
       source.triaged.set(p.index, v)
     }
-    for (const t of [...this.tasks])
-      if (t.job.src === src && (t.state === 'queued' || t.state === 'rendered'))
-        this.refuseIfTriaged(t)
+    for (const t of [...this.tasks]) {
+      if (t.job.src !== src) continue
+      if (t.state === 'queued' || t.state === 'rendered') this.refuseIfTriaged(t)
+      else if (this.batches.has(t)) this.refuseSplit(t)
+    }
   }
 
   /**
@@ -1060,6 +1064,17 @@ export class Coordinator {
     const refusal = this.triageRefusal(t)
     if (refusal) this.finalize(t, refusal)
     return refusal !== null
+  }
+
+  /**
+   * `refuseIfTriaged` for a page whose thread waits for its units: the thread cannot resume without
+   * them, so it goes with the page. Helpers finish the unit they are reading; the answer is dropped.
+   */
+  private refuseSplit(t: Task): boolean {
+    if (!this.refuseIfTriaged(t)) return false
+    const slot = this.recognizers.find((s) => s.task === t)
+    if (slot) this.retireRecognizer(slot)
+    return true
   }
 
   /**
@@ -1863,6 +1878,8 @@ export class Coordinator {
       this.endPageOnError(slot, t, false)
       return
     }
+    // Triage refused the page while it was being laid out: no unit of it is read.
+    if (this.refuseSplit(t)) return
     const n = m.units.length
     this.batches.set(t, {
       task: t,

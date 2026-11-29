@@ -200,8 +200,12 @@ async function handle(msg: ToRecognize): Promise<void> {
         stderrLines += r.stderrLines
         return r
       },
-      layout: (img: Parameters<Tess['layout']>[0], params: Parameters<Tess['layout']>[1]) =>
-        engine.layout(img, params),
+      layout: (img: Parameters<Tess['layout']>[0], params: Parameters<Tess['layout']>[1]) => {
+        const before = engine.stderrCount
+        const blocks = engine.layout(img, params)
+        stderrLines += engine.stderrCount - before
+        return blocks
+      },
       recognizeLaidOut: () => {
         const r = engine.recognizeLaidOut()
         stderrLines += r.stderrLines

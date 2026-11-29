@@ -311,21 +311,19 @@ describe('createTess', () => {
     expect(tess.broken).toBe(true)
   })
 
-  it('an image refused because an allocation failed is OOM-shaped, by recognize and layout', async () => {
-    for (const run of ['recognize', 'layout'] as const) {
-      const f = fake({
-        imageRejected: true,
-        stderrDuringLoad: ['Error in pixCreateNoInit: pixdata_malloc fail for data']
-      })
-      const tess = await createTess(
-        { factory: f.factory, wasmModule: EMPTY_WASM, traineddata: DATA },
-        ['eng']
-      )
-      expect(() => tess[run](IMG, fullPageParams(300)), run).toThrow(
-        expect.objectContaining({ kind: 'oom', name: 'OcrOutOfMemory' })
-      )
-      expect(tess.broken, run).toBe(true)
-    }
+  it('an image refused because an allocation failed is OOM-shaped', async () => {
+    const f = fake({
+      imageRejected: true,
+      stderrDuringLoad: ['Error in pixCreateNoInit: pixdata_malloc fail for data']
+    })
+    const tess = await createTess(
+      { factory: f.factory, wasmModule: EMPTY_WASM, traineddata: DATA },
+      ['eng']
+    )
+    expect(() => tess.recognize(IMG, fullPageParams(300))).toThrow(
+      expect.objectContaining({ kind: 'oom', name: 'OcrOutOfMemory' })
+    )
+    expect(tess.broken).toBe(true)
   })
 
   const thrown = async (script: FakeScript): Promise<TessError> => {
@@ -592,14 +590,20 @@ describe('layout (units)', () => {
     expect(f.calls).not.toContain('recognize')
   })
 
-  it('a failed allocation in layout is OOM-shaped, whatever it returned', async () => {
-    const stderrDuringLayout = ['Error in pixCreateNoInit: pixdata_malloc fail for data']
-    for (const layoutRows of [ROWS, undefined]) {
-      const { tess } = await start({ layoutRows, stderrDuringLayout })
-      expect(() => tess.layout(BIG, fullPageParams(300))).toThrow(
-        expect.objectContaining({ kind: 'oom', name: 'OcrOutOfMemory' })
-      )
-      expect(tess.broken).toBe(true)
+  it('a failed allocation while loading or in layout: no layout, and the engine reads on', async () => {
+    const line = ['Error in pixCreateNoInit: pixdata_malloc fail for data']
+    for (const script of [
+      { layoutRows: ROWS, stderrDuringLayout: line },
+      { stderrDuringLayout: line },
+      { layoutRows: ROWS, stderrDuringLoad: line }
+    ]) {
+      const { tess } = await start(script)
+      // Blocks may be missing from such a layout, and a missing one would be missing text.
+      expect(tess.layout(BIG, fullPageParams(300))).toBeNull()
+      expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
+      // Reading the page whole on this engine says whether the failure is real: here it is not.
+      expect(tess.broken).toBe(false)
+      expect(tess.recognize(BIG, fullPageParams(300)).hocr).toBe('<laid-out/>')
     }
     // Any other line is not: the layout stands.
     const { tess } = await start({
@@ -609,13 +613,29 @@ describe('layout (units)', () => {
     expect(tess.layout(BIG, fullPageParams(300))).toHaveLength(3)
   })
 
-  it('a refused image, an abort and a quit fail layout as they fail recognize', async () => {
-    const refused = await start({ layoutRows: ROWS, imageRejected: true })
-    expect(() => refused.tess.layout(BIG, fullPageParams(300))).toThrow(
-      expect.objectContaining({ kind: 'params' })
-    )
-    expect(refused.f.calls).toContain('unlink:/input')
-    expect(refused.f.calls).not.toContain('analyseLayout')
+  it('a refused image is no layout; recognize then says why, as if it had been asked first', async () => {
+    for (const [stderrDuringLoad, kind] of [
+      [[], 'params'],
+      [['Error in pixCreateNoInit: pixdata_malloc fail for data'], 'oom']
+    ] as const) {
+      const { f, tess } = await start({
+        layoutRows: ROWS,
+        imageRejected: true,
+        stderrDuringLoad: [...stderrDuringLoad]
+      })
+      expect(tess.layout(BIG, fullPageParams(300))).toBeNull()
+      expect(f.calls).toContain('unlink:/input')
+      expect(f.calls).not.toContain('analyseLayout')
+      expect(tess.broken).toBe(false)
+      expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
+      expect(() => tess.recognize(BIG, fullPageParams(300))).toThrow(
+        expect.objectContaining({ kind })
+      )
+      expect(tess.broken).toBe(true)
+    }
+  })
+
+  it('an abort and a quit fail layout as they fail recognize', async () => {
     const aborted = await start({ layoutRows: ROWS, abortIn: 'AnalyseLayout' })
     expect(() => aborted.tess.layout(BIG, fullPageParams(300))).toThrow(
       expect.objectContaining({ kind: 'abort' })
@@ -625,7 +645,7 @@ describe('layout (units)', () => {
       expect.objectContaining({ kind: 'exit' })
     )
     expect(process.exitCode).toBe(0)
-    for (const { tess } of [refused, aborted, quit]) {
+    for (const { tess } of [aborted, quit]) {
       expect(tess.broken).toBe(true)
       expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
     }
