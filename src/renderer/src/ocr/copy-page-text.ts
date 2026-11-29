@@ -9,24 +9,35 @@
 import { pageCopyText } from '../search/copy-text'
 import type { FindTextAccess } from '../search/find-controller'
 import type { OcrFindSupply } from './ocr-find-supply'
+import { canCopyText, type SourceProtection } from '../pdfx/protection'
 
 export interface CopyPageTextDeps {
   text: FindTextAccess
   supply: Pick<OcrFindSupply, 'ensure'>
   /** `window.api.writeClipboardText`. */
   write: (text: string) => Promise<void>
+  /**
+   * The protection of the page's source (PdfSource.protection), when it has one: a protected PDF
+   * whose permissions don't allow copying its text (pdfx/protection.ts `canCopyText`) is refused,
+   * as the open notice says ("no copying text").
+   */
+  protectionOf?: (pageKey: string) => SourceProtection | undefined
 }
 
 export type CopyPageTextResult =
   | { copied: true; chars: number }
-  /** `empty`: the page has no text (after redaction filtering); `failed`: the clipboard refused. */
-  | { copied: false; reason: 'empty' | 'failed' }
+  /**
+   * `empty`: the page has no text (after redaction filtering); `failed`: the clipboard refused;
+   * `protected`: its PDF's permissions don't allow copying its text.
+   */
+  | { copied: false; reason: 'empty' | 'failed' | 'protected' }
 
 /** Copy one page's text (by page key) to the clipboard. */
 export async function copyPageText(
   pageKey: string,
   deps: CopyPageTextDeps
 ): Promise<CopyPageTextResult> {
+  if (!canCopyText(deps.protectionOf?.(pageKey))) return { copied: false, reason: 'protected' }
   // Native text read and the recognised text supplied (with its removal report) first, so a page
   // nobody searched yet copies all of its text, and a redacted one copies none it should not.
   await deps.supply.ensure(pageKey)

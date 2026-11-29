@@ -49,7 +49,7 @@ export interface OcrIssue {
 
 /** The row copy (DESIGN.md §3.8 "Summary popover" and "Summary rows (new)"). */
 export const ISSUE_COPY: Record<OcrIssueKind, string> = {
-  protected: 'This PDF is protected; PDFx can’t add searchable text to it.',
+  protected: 'This PDF’s permissions don’t allow adding searchable text.',
   'too-large': 'This page is too large for text recognition.',
   'user-unit': 'Unsupported page units',
   'image-format': 'This page’s image format isn’t supported for text recognition yet',
@@ -64,6 +64,10 @@ export const ISSUE_COPY: Record<OcrIssueKind, string> = {
   ours: 'Already recognized by PDFx',
   'has-text': 'Skipped — already has searchable text'
 }
+
+/** The `protected` row of a protected PDF that PDFx could not decrypt (no permissions to name). */
+export const PROTECTED_UNREADABLE_COPY =
+  'This PDF is protected, and PDFx couldn’t prepare it for text recognition.'
 
 /** Rows that are only information: they never make the chip say "need attention". */
 const INFORMATIONAL: ReadonlySet<OcrIssueKind> = new Set(['ours', 'has-text'])
@@ -80,7 +84,10 @@ export function pageIssue(s: OcrPageState): OcrIssue | null {
     text: ISSUE_COPY[kind],
     retry
   })
-  if (s.skip === 'protected' || s.status === 'skipped-protected') return issue('protected')
+  if (s.skip === 'protected' || s.status === 'skipped-protected')
+    return s.unreadable
+      ? { ...issue('protected'), text: PROTECTED_UNREADABLE_COPY }
+      : issue('protected')
   if (s.status === 'too-large' || s.reason === 'page-too-large' || s.reason === 'source-too-large')
     return issue('too-large')
   if (s.reason === 'user-unit') return issue('user-unit')

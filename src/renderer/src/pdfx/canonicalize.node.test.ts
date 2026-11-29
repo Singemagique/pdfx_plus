@@ -3,6 +3,7 @@ import { PDFDocument, PDFName, PDFRawStream, StandardFonts } from 'pdf-lib'
 
 import {
   CANON_ALG,
+  CANON_ALG_ENCRYPTED,
   canonicalNumber,
   compareIntegrity,
   computeIntegrity,
@@ -91,6 +92,27 @@ describe('pdfx-canon/1 integrity', () => {
     expect(rec.pageHashes).toHaveLength(2) // both pages hashed, no throw
   })
 
+  it('T5: a stray `)` outside a string ends promptly and is hashed as its own token', async () => {
+    // Before the fix the token branch made no progress on a lone `)` and spun until a RangeError
+    // (~49 s on exactly this content). Each stream is one page, so the tokens are comparable.
+    const pdf = async (content: string): Promise<Uint8Array> => {
+      const doc = await PDFDocument.create()
+      const stream = PDFRawStream.of(doc.context.obj({}), new TextEncoder().encode(content))
+      doc.addPage([200, 200]).node.set(PDFName.of('Contents'), doc.context.register(stream))
+      return doc.save()
+    }
+    const page = async (content: string): Promise<string> =>
+      (await integrityOf(await pdf(content))).pageHashes[0]
+    const bytes = await pdf('0 0 m ) S')
+    const t0 = performance.now()
+    const stray = (await integrityOf(bytes)).pageHashes[0]
+    expect(performance.now() - t0).toBeLessThan(100)
+    expect(stray).toMatch(/^[0-9a-f]{64}$/)
+    expect(await page('0  0 m\n)\nS')).toBe(stray) // whitespace-invariant like every token
+    expect(await page('0 0 m S')).not.toBe(stray) // the `)` is part of the hashed content
+    expect(await page('0 0 m ))) S')).not.toBe(stray)
+  })
+
   it('records the algorithm tag and one hash per page', async () => {
     const rec = await computeIntegrity(await PDFDocument.load(await makePdf('x')))
     expect(rec.canonAlg).toBe(CANON_ALG)
@@ -122,6 +144,14 @@ describe('compareIntegrity (the import tamper gate)', () => {
       pageHashes: [actual.pageHashes[0], 'changed']
     }
     expect(compareIntegrity(actual, record)).toEqual({ tampered: true, changedPages: [2] })
+  })
+
+  it('checks a record tagged pdfx-canon/1+decrypt (an encrypted .pdfx) like pdfx-canon/1', async () => {
+    const a = await integrityOf(await makePdf('one'))
+    const b = await integrityOf(await makePdf('two'))
+    const tagged = { ...a, canonAlg: CANON_ALG_ENCRYPTED }
+    expect(compareIntegrity(a, tagged)).toEqual({ tampered: false, changedPages: [] })
+    expect(compareIntegrity(b, tagged)).toEqual({ tampered: true, changedPages: [1, 2] })
   })
 
   it('treats an absent record or unknown algorithm as clean (cannot prove tampering)', async () => {

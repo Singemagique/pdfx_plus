@@ -533,6 +533,31 @@ describe('Find supply', () => {
     ).resolves.toEqual({ copied: false, reason: 'empty' })
     expect(write).not.toHaveBeenCalled()
   })
+
+  it('Copy Page Text refuses a protected PDF whose permissions do not allow copying text', async () => {
+    const r = await rig({ predict: async () => new Map([[makePageKey('scan', 0), []]]) })
+    await recognise(r, ['hello', 'world'])
+    const write = vi.fn(async () => {})
+    const deps = { text: r.engine, supply: r.supply, write }
+    const noExtract = { revision: 6, rawP: -3904 | 0x8, rights: 0x8, readable: true }
+    await expect(copyPageText(r.key, { ...deps, protectionOf: () => noExtract })).resolves.toEqual({
+      copied: false,
+      reason: 'protected'
+    })
+    // A view-only source (PDFx could not decrypt it) is refused too.
+    const unread = { revision: -1, rawP: 0, rights: 0, readable: false }
+    await expect(copyPageText(r.key, { ...deps, protectionOf: () => unread })).resolves.toEqual({
+      copied: false,
+      reason: 'protected'
+    })
+    expect(write).not.toHaveBeenCalled()
+    // "Extract" granted: copied as any page.
+    const extract = { ...noExtract, rawP: -3904 | 0x18, rights: 0x18 }
+    await expect(copyPageText(r.key, { ...deps, protectionOf: () => extract })).resolves.toEqual({
+      copied: true,
+      chars: 'hello world'.length
+    })
+  })
 })
 
 describe('redactionOutcome (the scan-redaction note, PR8)', () => {

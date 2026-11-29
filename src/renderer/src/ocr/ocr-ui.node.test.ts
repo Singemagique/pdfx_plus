@@ -17,6 +17,7 @@ import {
   nextRuns,
   overallProgress,
   pageIssue,
+  PROTECTED_UNREADABLE_COPY,
   removedCopy,
   removeTargets,
   runProgress,
@@ -99,9 +100,7 @@ describe('pageIssue (summary rows)', () => {
     expect(ISSUE_COPY['has-text']).toBe('Skipped — already has searchable text')
     expect(ISSUE_COPY.timeout).toBe('Took too long and was skipped')
     expect(ISSUE_COPY.oom).toBe('Couldn’t recognize (out of memory)')
-    expect(ISSUE_COPY.protected).toBe(
-      'This PDF is protected; PDFx can’t add searchable text to it.'
-    )
+    expect(ISSUE_COPY.protected).toBe('This PDF’s permissions don’t allow adding searchable text.')
     expect(ISSUE_COPY['too-large']).toBe('This page is too large for text recognition.')
     expect(ISSUE_COPY['user-unit']).toBe('Unsupported page units')
     expect(ISSUE_COPY['image-format']).toBe(
@@ -463,5 +462,22 @@ describe('language packs copy (PR9)', () => {
     expect(notInstalledCopy(['rus', 'jpn'])).toBe(
       'Russian and Japanese language data isn’t installed yet. Download it, or remove those languages, before recognizing.'
     )
+  })
+})
+
+describe('the protected row', () => {
+  it('names the permissions, or that PDFx could not decrypt the file', () => {
+    const state = {
+      pageClass: 'protected' as const,
+      status: 'skipped-protected' as const,
+      skip: 'protected' as const,
+      hasText: false,
+      meanConfCal: null,
+      scan: false,
+      removed: false,
+      triaged: true
+    }
+    expect(pageIssue(state)?.text).toBe(ISSUE_COPY.protected)
+    expect(pageIssue({ ...state, unreadable: true })?.text).toBe(PROTECTED_UNREADABLE_COPY)
   })
 })

@@ -40,6 +40,7 @@ import { isUserLang } from '../../../../shared/ocr/protocol'
 import { isSignedSource, SIGNED_SOURCE_NOTE } from '../../ocr/signed-source'
 import type { DocEntry } from '../../types'
 import { makePageKey } from '../../edit/model'
+import { ocrPermitted } from '../../pdfx/protection'
 import { CloseIcon } from '../icons'
 
 export const DIALOG_COPY = {
@@ -51,6 +52,15 @@ export const DIALOG_COPY = {
   include: 'Include recognized text when exporting',
   keep: 'Recognition is kept while the file is open. Export or save as .pdfx to keep it.'
 } as const
+
+/**
+ * Under the scopes when pages of protected PDFs are left out (pdfx/protection.ts `ocrPermitted`):
+ * they are never triaged, so they are in no count, and without this nothing says they were seen.
+ */
+export const protectedSkipNote = (n: number): string =>
+  n === 1
+    ? '1 page of a protected PDF is skipped: its permissions don’t allow adding searchable text.'
+    : `${n} pages of protected PDFs are skipped: their permissions don’t allow adding searchable text.`
 
 type Scope = 'doc' | 'all' | 'page'
 
@@ -134,6 +144,18 @@ export function RecognizeDialog({
     // Once per opening: later docs changes are triaged by the store's own gates.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [store])
+
+  // Recognize only: Replace lists pages that already have text, which no protected page can gain.
+  const skippedProtected = useMemo(
+    () =>
+      replace || fixedKeys
+        ? 0
+        : docs.reduce(
+            (n, d) => n + d.pages.filter((p) => !ocrPermitted(p.source.protection)).length,
+            0
+          ),
+    [docs, replace, fixedKeys]
+  )
 
   const focusDoc = focusDocId ? summary.byDoc.get(focusDocId) : undefined
   const docKeys = focusDoc ? (replace ? focusDoc.replaceable : focusDoc.unrecognized) : []
@@ -537,6 +559,9 @@ export function RecognizeDialog({
             </label>
           ))}
           {checking && !fixedKeys && <p className="sign-module-hint">Checking pages…</p>}
+          {skippedProtected > 0 && (
+            <p className="sign-module-hint">{protectedSkipNote(skippedProtected)}</p>
+          )}
         </fieldset>
 
         <fieldset className="ocr-fieldset">

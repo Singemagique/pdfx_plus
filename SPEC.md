@@ -112,6 +112,17 @@ auto-loaded, though the user may choose to recover them. An absent record or an
 unknown `canonAlg` cannot prove tampering and is treated as clean (never
 enforced).
 
+**Encrypted collections (`pdfx-canon/1+decrypt`).** A `.pdfx` may be encrypted
+(PDFx writes one when its documents came from a PDF whose owner restricted
+printing, copying or changes, so the collection keeps those restrictions: the
+Standard security handler, revision 6, empty user password). Its record is the
+same `pdfx-canon/1` hash, computed over the **decrypted** page content, but
+tagged `canonAlg: "pdfx-canon/1+decrypt"`: a reader that decrypts the file
+before hashing it checks it exactly like `pdfx-canon/1`; a reader that cannot
+decrypt sees an unknown `canonAlg` and treats the record as clean, instead of
+hashing ciphertext and reporting tampering. The manifest attachment itself is
+encrypted like every stream; any PDF reader that opens the file decrypts it.
+
 ## Reader behavior
 
 - If the file has **no** `pdfx-manifest.json` attachment, treat it as a

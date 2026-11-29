@@ -51,6 +51,7 @@ import type { FrameBox } from './ocr-export'
 import { getPdfium } from './pdfium'
 import type { PixelReplacement } from './pixel-redact'
 import { imageCandidates, PixelSwapError, swapPixelImages } from './pixel-redact-doc'
+import { ProtectedSourceError } from './protection'
 import { deleteUnreachable, forEachRef } from './reachable'
 import { trimXObjects } from './xobject-trim'
 import {
@@ -149,12 +150,13 @@ export async function sanitizeRedacted(
   pixels?: ReadonlyMap<number, readonly PixelReplacement[]>
 ): Promise<Uint8Array> {
   const doc = await PDFDocument.load(bytes, { updateMetadata: false, ignoreEncryption: true })
+  // Unreachable: encrypted sources are decrypted when they are opened (protection.ts), so the
+  // PDFium pass never writes an encrypted document. Should one arrive, none of the scans below
+  // could read its streams: fail the export rather than return it half-sanitized.
+  if (doc.isEncrypted) throw new Error('redaction: the source PDF is still encrypted')
   const ctx = doc.context
   const unlinked: PDFRef[] = []
-  if (pixels?.size) {
-    if (doc.isEncrypted) throw new PixelSwapError('pixel redaction: encrypted output')
-    unlinked.push(...swapPixelImages(doc, pixels))
-  }
+  if (pixels?.size) unlinked.push(...swapPixelImages(doc, pixels))
   const collect = (o: PDFObject | undefined): void => {
     if (o instanceof PDFRef) unlinked.push(o)
     else forEachRef(o, (r) => unlinked.push(r))
@@ -196,12 +198,9 @@ export async function sanitizeRedacted(
     }
     if (keep.length !== annots.size()) node.set(PDFName.of('Annots'), ctx.obj(keep))
   }
-  // An encrypted source's streams cannot be read here, so neither its XObjects nor its fonts can
-  // be scanned. XObjects first: a form taken out no longer counts as showing text in a font.
-  if (!doc.isEncrypted) {
-    unlinked.push(...trimXObjects(doc))
-    unlinked.push(...trimFonts(doc).unlinked)
-  }
+  // XObjects first: a form taken out no longer counts as showing text in a font.
+  unlinked.push(...trimXObjects(doc))
+  unlinked.push(...trimFonts(doc).unlinked)
   deleteUnreachable(ctx, unlinked)
   return doc.save({ useObjectStreams: false, updateFieldAppearances: false })
 }
@@ -252,6 +251,10 @@ export async function buildRedactedSources(
     for (const [pageIndex, reds] of pages) {
       const entry = pageByKey.get(makePageKey(sourceKey, pageIndex))
       if (!entry) continue
+      // A protected source PDFx could not decrypt holds ciphertext: never redacted (the export
+      // is refused before this, useExport / protection.ts).
+      if (entry.source.protection && !entry.source.protection.readable)
+        throw new ProtectedSourceError('a protected source PDF could not be prepared for export')
       sourceBytes = entry.source.bytes
       // page.view = [x0, y0, x1, y1]: the visible box (CropBox ∩ MediaBox) in UNROTATED user space.
       // Editor overlay coords are relative to its lower-left, so convert each box's DIMENSIONS via

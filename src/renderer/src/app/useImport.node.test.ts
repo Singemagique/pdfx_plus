@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { tamperGate } from './useImport'
+import { protectedNotice, tamperGate } from './useImport'
 import type { ImportedMirror } from '../pdfx/mirror'
+import type { DocEntry, PdfSource } from '../types'
 
 // useImport pulls in the pdf.js-backed loaders through ./external-drop; the gate itself needs none
 // of them, so stub the modules out and keep this a pure unit test.
@@ -72,6 +73,26 @@ describe('tamperGate', () => {
     expect(await detail([1, 2])).toBe('Pages 1, 2 changed since these edits were saved.')
     expect(await detail(Array.from({ length: 11 }, (_, i) => i + 1))).toBe(
       '11 pages changed since these edits were saved.'
+    )
+  })
+})
+
+describe('protectedNotice (said when a protected document opens)', () => {
+  const docWith = (name: string, rights?: number): DocEntry => {
+    const source: PdfSource = { id: name, bytes: new Uint8Array(), pdf: null as never }
+    if (rights !== undefined) source.protection = { revision: 6, rawP: -3904 | rights, rights, readable: true } // prettier-ignore
+    return {
+      id: name,
+      name,
+      pages: [{ id: `${name}-p`, source, pageIndex: 0, width: 1, height: 1 }]
+    }
+  }
+
+  it('names the first protected document that restricts anything, else says nothing', () => {
+    expect(protectedNotice([docWith('A')])).toBeNull()
+    expect(protectedNotice([docWith('A'), docWith('B', 0xf3c)])).toBeNull()
+    expect(protectedNotice([docWith('A'), docWith('Contract', 0x400)])).toBe(
+      '“Contract” is protected: its pages can be exported and reordered, but not changed.'
     )
   })
 })

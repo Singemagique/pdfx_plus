@@ -3,6 +3,7 @@
 // d_eff through rotated, skewed, Form-nested and strip placements, the DPI table, encryption, the
 // broken-ToUnicode signal, and the JPX SIZ pre-check refusing without ever decoding the image.
 
+import { createHash } from 'node:crypto'
 import fontkit from '@pdf-lib/fontkit'
 import { PDFDict, PDFDocument, PDFName, degrees } from 'pdf-lib'
 import { beforeAll, describe, expect, it } from 'vitest'
@@ -580,9 +581,12 @@ describe('the generated-char rule (PR0): IsGenerated before any text-object look
 })
 
 describe('encryption → protected (§3.0 #17)', () => {
-  it('RC4-40 (R2), RC4-128 (R3) and AES-256 (R6) owner-password scans are `protected`', async () => {
+  it('RC4-40 (R2), RC4-128 (R3), AES-128 (R4) and AES-256 (R6) owner-password scans are `protected`', async () => {
+    // Defence in depth: the renderer decrypts an owner-password source when it opens it and sends
+    // only the plaintext of one whose permissions allow OCR (pdfx/protection.ts); encrypted bytes
+    // that still arrive here are never read.
     const s = await scan('encrypted-owner')
-    for (const R of [2, 3, 6] as const) {
+    for (const R of [2, 3, 4, 6] as const) {
       const t = triage(encryptedScan(s.raster, 100, R))
       expect(t.pages).toEqual([
         {
@@ -599,6 +603,65 @@ describe('encryption → protected (§3.0 #17)', () => {
     // The unencrypted control: the same writer without a handler is a scan.
     const plain = one(await fillPage(s.raster, 100))
     expect(plain.pageClass).toBe('scanned')
+  })
+
+  it('the DECRYPTED bytes the renderer sends triage and render exactly like the unencrypted scan', async () => {
+    // What the renderer does at open (pdfx/protection.ts `unlockOwnerProtected`): PDFium opens the
+    // owner-password file with '' and rewrites it with FPDF_REMOVE_SECURITY (3). A source whose
+    // permissions allow OCR is sent decrypted, so it must be read as its control would be.
+    const decrypt = (bytes: Uint8Array): Uint8Array => {
+      const m = mod as unknown as {
+        FPDF_LoadMemDocument(p: number, n: number, pw: string): number
+        FPDF_SaveAsCopy(d: number, fw: number, f: number): boolean
+        FPDF_CloseDocument(d: number): void
+      }
+      const rt = mod.pdfium as unknown as {
+        HEAPU8: Uint8Array
+        wasmExports: { malloc(n: number): number; free(p: number): void }
+        setValue(p: number, v: number, t: string): void
+        addFunction(f: (...a: number[]) => number, s: string): number
+        removeFunction(p: number): void
+      }
+      const ptr = rt.wasmExports.malloc(bytes.length)
+      rt.HEAPU8.set(bytes, ptr)
+      const doc = m.FPDF_LoadMemDocument(ptr, bytes.length, '')
+      const chunks: Uint8Array[] = []
+      const write = rt.addFunction((_t: number, d: number, n: number) => {
+        chunks.push(new Uint8Array(rt.HEAPU8.subarray(d, d + n)))
+        return 1
+      }, 'iiii')
+      const fw = rt.wasmExports.malloc(8)
+      rt.setValue(fw, 1, 'i32')
+      rt.setValue(fw + 4, write, 'i32')
+      expect(m.FPDF_SaveAsCopy(doc, fw, 3)).toBe(true)
+      rt.wasmExports.free(fw)
+      rt.removeFunction(write)
+      m.FPDF_CloseDocument(doc)
+      rt.wasmExports.free(ptr)
+      return new Uint8Array(Buffer.concat(chunks))
+    }
+    const render = (bytes: Uint8Array, dpi: number, w: number, h: number): string => {
+      const sab = new Uint8Array(new SharedArrayBuffer(bytes.length))
+      sab.set(bytes)
+      const engine = new RasterEngine(mod)
+      engine.attach('s', sab)
+      const r = engine.render({ src: 's', index: 0, dpi, userUnit: 1, frame: { width: w, height: h } }) // prettier-ignore
+      engine.closeAll()
+      if (r.kind !== 'ok') throw new Error(JSON.stringify(r))
+      return `${r.width}x${r.height}:${createHash('sha256').update(r.data).digest('hex')}`
+    }
+    const s = await scan('encrypted-owner')
+    const control = one(await fillPage(s.raster, 100))
+    expect(control).toMatchObject({ pageClass: 'scanned', renderDpi: 300 })
+    const W = (s.raster.width * 72) / 100
+    const H = (s.raster.height * 72) / 100
+    const controlRender = render(await fillPage(s.raster, 100), 300, W, H)
+    for (const R of [2, 3, 4, 6] as const) {
+      const dec = decrypt(encryptedScan(s.raster, 100, R, { P: -3904 | 0x8 | 0x10 }))
+      const t = one(dec)
+      expect({ ...t, signals: undefined }, `R${R}`).toEqual({ ...control, signals: undefined })
+      expect(render(dec, 300, W, H), `R${R}`).toBe(controlRender)
+    }
   })
 
   it('a user-password file does not open (PDFium error 4)', async () => {
