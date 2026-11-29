@@ -20,15 +20,23 @@ import {
 import * as fsp from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import * as zlib from 'node:zlib'
 import { gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 // The same functions, watched: which files main reads, when it renames, and how it gunzips (the
 // caps and the fsync are rules no outcome shows on its own).
+const z = vi.hoisted(() => ({
+  gunzips: [] as Array<{ maxOutputLength?: number; error: Error | null }>
+}))
 vi.mock('node:zlib', async (orig) => {
   const a = await orig<typeof import('node:zlib')>()
-  return { ...a, gunzipSync: vi.fn(a.gunzipSync) }
+  type Done = (error: Error | null, result: Buffer) => void
+  const gunzip = (b: Uint8Array, o: { maxOutputLength?: number }, done: Done): void =>
+    a.gunzip(b, o, (error, result) => {
+      z.gunzips.push({ ...o, error })
+      done(error, result)
+    })
+  return { ...a, gunzip }
 })
 vi.mock('node:fs/promises', async (orig) => {
   const a = await orig<typeof import('node:fs/promises')>()
@@ -84,7 +92,7 @@ let dirs: string[] = []
 afterEach(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true })
   dirs = []
-  vi.mocked(zlib.gunzipSync).mockClear()
+  z.gunzips.length = 0
   vi.mocked(fsp.readFile).mockClear()
   vi.mocked(fsp.rename).mockClear()
 })
@@ -146,6 +154,8 @@ function packs(
     adminDir: null,
     fetch,
     catalogue: [AAA.entry, BBB.entry],
+    // No bundled languages unless a test names them (the real ENGINE_DATA has its own tests).
+    bundled: {},
     mirrors: [],
     progressMs: 0,
     onInstalled: (x) => installed.push(x),
@@ -530,15 +540,12 @@ describe('Install from file…', () => {
     const bomb = gzipSync(new Uint8Array(maxRaw + 1_000_000))
     expect(bomb.length).toBeLessThan(10_000)
     const { p, dir } = packs(async () => ok(body([])))
-    const gunzip = vi.mocked(zlib.gunzipSync)
-    gunzip.mockClear()
+    z.gunzips.length = 0
     expect(await p.installFile(src('bomb.gz', bomb))).toEqual({ ok: false, error: 'unknown-file' })
-    expect(gunzip).toHaveBeenCalledTimes(1)
-    const opts = gunzip.mock.calls[0][1] as zlib.ZlibOptions | undefined
-    expect(opts?.maxOutputLength).toBeLessThanOrEqual(maxRaw + 1)
+    expect(z.gunzips).toHaveLength(1)
+    expect(z.gunzips[0].maxOutputLength).toBeLessThanOrEqual(maxRaw + 1)
     // Refused because the cap stopped it, not after inflating the whole thing.
-    expect(gunzip.mock.results[0].type).toBe('throw')
-    expect(gunzip.mock.results[0].value).toBeInstanceOf(RangeError)
+    expect(z.gunzips[0].error).toBeInstanceOf(RangeError)
     expect(files(dir)).toEqual([])
   })
 

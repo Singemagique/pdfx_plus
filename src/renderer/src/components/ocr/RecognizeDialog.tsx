@@ -1,7 +1,9 @@
 // The Recognize Text… / Replace Recognized Text… dialog (DESIGN.md §3.8 "Dialog", "Language
 // picker"), in the Sign dialog's modal pattern (focus trap, Esc). Pages scope, language chips with
 // a searchable picker (Included, Installed and Download groups with native names, sizes and the
-// host; CJK labelled; "Install from file…" in its footer, PR9), the auto-recognise settings, the
+// host; CJK labelled; "Install from file…" in its footer, PR9; the user's own files in their own
+// group with a "Not verified" badge and Remove, after the "can't verify" confirmation, D6), the
+// auto-recognise settings, the
 // privacy line, the D8 wording and the D7 export
 // setting. Opening it asks the store to triage the collection (Stage 0 gate (b)), so the counts
 // fill in as triage answers. Settings are saved when the user recognises, never on Cancel.
@@ -21,6 +23,8 @@ import {
   CJK_NOTE,
   INCLUDED_LANGS,
   MAX_LANGS,
+  NOT_VERIFIED,
+  UNTRUSTED_COPY,
   installErrorCopy,
   langLabel,
   langMatches,
@@ -32,6 +36,7 @@ import {
   type LangOption
 } from '../../ocr/ocr-ui'
 import { LangDownloadPrompt } from './LangDownloadPrompt'
+import { isUserLang } from '../../../../shared/ocr/protocol'
 import { isSignedSource, SIGNED_SOURCE_NOTE } from '../../ocr/signed-source'
 import type { DocEntry } from '../../types'
 import { makePageKey } from '../../edit/model'
@@ -216,8 +221,32 @@ export function RecognizeDialog({
   const [consent, setConsent] = useState<string | null>(null)
   /** What the last Install from file… said. */
   const [installNote, setInstallNote] = useState<string | null>(null)
+  /** An unverified file main staged, waiting for the "can't verify" answer (D6). */
+  const [untrusted, setUntrusted] = useState<{
+    token: string
+    fileName: string
+    settingsIgnored: boolean
+  } | null>(null)
+  /** Its trial is running (after Install anyway). */
+  const [testing, setTesting] = useState(false)
   const { langs: packs, snapshot: packSnap } = useLangPacks()
   const [submitting, setSubmitting] = useState(false)
+
+  // The dialog went away (Cancel, a click outside) with the confirmation unanswered: that is a no,
+  // so main deletes its staged copy now, not when the confirmation expires. Once Install anyway was
+  // pressed main has already taken the token, and the trial's outcome stands. A file dialog that
+  // outlives this one answers into nothing: its staged copy goes too.
+  const pending = useRef<{ packs: typeof packs; token: string | null }>({ packs, token: null })
+  pending.current = { packs, token: untrusted && !testing ? untrusted.token : null }
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      const { packs: p, token } = pending.current
+      if (token) p?.discardUntrusted(token)
+    }
+  }, [])
 
   const signed = useMemo(
     () => docs.some((d) => d.pages.some((p) => isSignedSource(p.source?.bytes))),
@@ -297,7 +326,16 @@ export function RecognizeDialog({
     ;(target ?? tabStops(b)[0])?.focus()
   })
 
+  /** Anything that takes the "can't verify" question off the screen unanswered answers it: no. */
+  const dropUntrusted = (): void => {
+    const { packs: p, token } = pending.current
+    if (!token) return
+    pending.current = { packs: p, token: null }
+    p?.discardUntrusted(token)
+    setUntrusted(null)
+  }
   const closePicker = (): void => {
+    dropUntrusted()
     consentFromChip.current = false
     setPicking(false)
     setQuery('')
@@ -317,13 +355,20 @@ export function RecognizeDialog({
     queueMicrotask(() => searchRef.current?.focus())
   }
   const downloadFromChip = (code: string): void => {
+    dropUntrusted()
     consentFromChip.current = true
     setQuery('')
     setInstallNote(null)
     setPicking(true)
     setConsent(code)
   }
-  escape.current = () => (consent ? closeConsent() : picking ? closePicker() : onClose())
+  const declineUntrusted = (): void => {
+    if (testing) return
+    dropUntrusted()
+    queueMicrotask(() => searchRef.current?.focus())
+  }
+  escape.current = () =>
+    untrusted ? declineUntrusted() : consent ? closeConsent() : picking ? closePicker() : onClose()
 
   if (!store) return null
 
@@ -365,10 +410,13 @@ export function RecognizeDialog({
   const downloadOptions = packOptions.filter((o) => !packs?.installed().has(o.code))
   const usable = (l: LangInfo): boolean => !langs.includes(l.code) && langMatches(l, query)
   const included = INCLUDED_LANGS.filter(usable)
-  const downloaded = installedOptions.filter(usable)
+  const installedUsable = installedOptions.filter(usable)
+  const downloaded = installedUsable.filter((o) => !(o as Partial<LangOption>).user)
+  /** The user's own files (D6): their own group, badge and Remove. */
+  const userFiles = installedUsable.filter((o) => (o as Partial<LangOption>).user)
   const downloadable = downloadOptions.filter(usable)
   /** Enter takes the first language that needs no download. */
-  const addable = [...included, ...downloaded]
+  const addable = [...included, ...downloaded, ...userFiles]
   const add = (code: string): void => {
     setLangs((ls) => (ls.length >= MAX_LANGS || ls.includes(code) ? ls : [...ls, code]))
     closePicker()
@@ -388,12 +436,57 @@ export function RecognizeDialog({
     if (!packs) return
     setInstallNote(null)
     const r = await packs.installFromFile()
+    if (!mounted.current) {
+      if (!r.ok && r.error === 'needs-confirmation') packs.discardUntrusted(r.token)
+      return
+    }
+    if (r.ok) {
+      if (langs.length < MAX_LANGS && !langs.includes(r.code)) add(r.code)
+      else setInstallNote(`${langName(r.code)} is installed.`)
+      return
+    }
+    if (r.error === 'needs-confirmation') {
+      setUntrusted({
+        token: r.token,
+        fileName: r.fileName,
+        settingsIgnored: r.settingsIgnored
+      })
+      return
+    }
+    setInstallNote(installErrorCopy(r))
+  }
+  /** Install anyway: main has the engine try the file in a throwaway process first. */
+  const confirmUntrusted = async (): Promise<void> => {
+    if (!packs || !untrusted || testing) return
+    setTesting(true)
+    const r = await packs.installUntrusted(untrusted.token)
+    setTesting(false)
+    setUntrusted(null)
     if (r.ok) {
       if (langs.length < MAX_LANGS && !langs.includes(r.code)) add(r.code)
       else setInstallNote(`${langName(r.code)} is installed.`)
       return
     }
     setInstallNote(installErrorCopy(r))
+    queueMicrotask(() => searchRef.current?.focus())
+  }
+  /** Remove one of the user's own files: from this dialog's choice and the saved one too. */
+  const removeUserFile = async (code: string): Promise<void> => {
+    if (!packs) return
+    setInstallNote(null)
+    const name = langName(code)
+    const ok = await packs.removeUser(code)
+    if (!ok) return
+    const keep = (ls: readonly string[]): string[] => {
+      const next = ls.filter((l) => l !== code)
+      return next.length > 0 ? next : ['eng']
+    }
+    setLangs((ls) => keep(ls))
+    const saved = settings?.['ocr.languages']
+    if (saved?.includes(code))
+      void store?.setSettings({ 'ocr.languages': keep(saved) }).catch(() => {})
+    setInstallNote(`Removed ${name}.`)
+    queueMicrotask(() => searchRef.current?.focus())
   }
   const option = (l: LangOption | LangInfo, onPick: () => void): React.JSX.Element => {
     const o = l as Partial<LangOption>
@@ -401,6 +494,7 @@ export function RecognizeDialog({
       <button key={l.code} role="option" aria-selected={false} onClick={onPick}>
         <span className="ocr-picker-row">
           <span className="ocr-picker-name">{l.label}</span>
+          {o.user && <span className="ocr-badge-unverified">{NOT_VERIFIED}</span>}
           {o.detail && <span className="ocr-picker-detail">{o.detail}</span>}
         </span>
         {o.cjk && <span className="ocr-picker-note">{CJK_NOTE}</span>}
@@ -412,7 +506,8 @@ export function RecognizeDialog({
     refocus.current = { kind: 'chip', index }
   }
 
-  const canSubmit = keys.length > 0 && langs.length > 0 && !submitting
+  // Not while the "can't verify" question is open or the file is being tested: answer that first.
+  const canSubmit = keys.length > 0 && langs.length > 0 && !submitting && !untrusted && !testing
   const submit = async (): Promise<void> => {
     if (!canSubmit) return
     setSubmitting(true)
@@ -478,6 +573,9 @@ export function RecognizeDialog({
                 className={`ocr-lang-chip${notInstalled.includes(code) ? ' ocr-lang-chip-missing' : ''}`}
               >
                 {langLabel(code)}
+                {isUserLang(code) && !notInstalled.includes(code) && (
+                  <span className="ocr-badge-unverified">{NOT_VERIFIED}</span>
+                )}
                 {notInstalled.includes(code) && (
                   <>
                     <span className="ocr-lang-chip-note"> · not installed</span>
@@ -485,6 +583,7 @@ export function RecognizeDialog({
                       <button
                         className="sign-link ocr-lang-chip-download"
                         aria-label={`Download ${langName(code)} language data`}
+                        disabled={testing}
                         onClick={() => downloadFromChip(code)}
                       >
                         Download
@@ -506,6 +605,7 @@ export function RecognizeDialog({
               <button
                 className="sign-link ocr-add-lang"
                 aria-expanded={picking}
+                disabled={testing}
                 onClick={() => (picking ? closePicker() : setPicking(true))}
               >
                 + Add language
@@ -527,7 +627,44 @@ export function RecognizeDialog({
               />
             </div>
           )}
-          {picking && !consentInfo && (
+          {picking && !consentInfo && untrusted && (
+            <div
+              className="ocr-picker ocr-untrusted"
+              role="alertdialog"
+              aria-labelledby="ocr-untrusted-title"
+              aria-describedby="ocr-untrusted-body"
+            >
+              <h3 id="ocr-untrusted-title">{UNTRUSTED_COPY.title}</h3>
+              <p id="ocr-untrusted-body">{UNTRUSTED_COPY.body(untrusted.fileName)}</p>
+              <p className="sign-module-hint">{UNTRUSTED_COPY.footnote(untrusted.fileName)}</p>
+              {untrusted.settingsIgnored && (
+                <p className="sign-module-hint">{UNTRUSTED_COPY.settingsIgnored}</p>
+              )}
+              {testing && (
+                <p className="sign-module-hint" role="status">
+                  {UNTRUSTED_COPY.testing}
+                </p>
+              )}
+              <div className="sign-actions">
+                <button
+                  className="btn glass primary"
+                  autoFocus
+                  disabled={testing}
+                  onClick={declineUntrusted}
+                >
+                  {UNTRUSTED_COPY.cancel}
+                </button>
+                <button
+                  className="btn glass"
+                  disabled={testing}
+                  onClick={() => void confirmUntrusted()}
+                >
+                  {UNTRUSTED_COPY.confirm}
+                </button>
+              </div>
+            </div>
+          )}
+          {picking && !consentInfo && !untrusted && (
             <div className="ocr-picker">
               <input
                 ref={searchRef}
@@ -536,7 +673,11 @@ export function RecognizeDialog({
                 placeholder="Search languages"
                 aria-label="Search languages"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => {
+                  setQuery(e.target.value)
+                  // What the last Install from file… or Remove said is about the list before this.
+                  setInstallNote(null)
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && addable[0]) {
                     e.preventDefault()
@@ -553,6 +694,21 @@ export function RecognizeDialog({
                 {included.map((l) => option(l, () => add(l.code)))}
                 {downloaded.length > 0 && <div className="ocr-picker-group">Installed</div>}
                 {downloaded.map((l) => option(l, () => add(l.code)))}
+                {userFiles.length > 0 && (
+                  <div className="ocr-picker-group">Your language files</div>
+                )}
+                {userFiles.map((l) => (
+                  <div key={l.code} className="ocr-picker-user">
+                    {option(l, () => add(l.code))}
+                    <button
+                      className="sign-link ocr-picker-remove"
+                      aria-label={`Remove ${l.label} (not verified) from this computer`}
+                      onClick={() => void removeUserFile(l.code)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
                 {downloadable.length > 0 && <div className="ocr-picker-group">Download</div>}
                 {downloadable.map((l) => option(l, () => setConsent(l.code)))}
                 {addable.length === 0 && downloadable.length === 0 && (

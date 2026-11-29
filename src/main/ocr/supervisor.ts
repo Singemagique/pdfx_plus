@@ -65,7 +65,8 @@ import {
   type OcrDisconnectReason,
   type OcrHostLimits,
   type OcrInit,
-  type TripwireSelfCheck
+  type TripwireSelfCheck,
+  type UserLangRecord
 } from '../../shared/ocr/protocol'
 
 export const SERVICE_NAME = 'pdfx-ocr'
@@ -434,8 +435,11 @@ export class OcrSupervisor {
    * startup check of the installed files). A child that has not had its `init` yet gets them in it,
    * since `init()` is read fresh then; a running one is told now. Paths only ever come from main.
    */
-  setLanguages(tessdata: Record<string, string>): void {
-    if (this.gen?.alive && this.gen.ready) this.post({ languages: { tessdata } })
+  setLanguages(
+    tessdata: Record<string, string>,
+    userData: Record<string, UserLangRecord> = {}
+  ): void {
+    if (this.gen?.alive && this.gen.ready) this.post({ languages: { tessdata, userData } })
   }
 
   /** Battery / thermal / speed-limit changes from powerMonitor. */

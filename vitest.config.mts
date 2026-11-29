@@ -40,8 +40,8 @@ export default defineConfig({
       {
         resolve: { alias },
         test: {
-          // Tier 1 (DESIGN.md §3.9.3): the REAL Tesseract core and data from node_modules (the
-          // bytes resources/ocr ships, SHA-checked) on the synth presets, gated against
+          // Tier 1 (DESIGN.md §3.9.3): the REAL Tesseract core (vendor/tesseract-core) and data
+          // (node_modules), the bytes resources/ocr ships, SHA-checked, on the synth presets, gated against
           // bench/ocr-baseline.json. One file at a time: each runs real recognize threads.
           name: 'ocr',
           environment: 'node',
