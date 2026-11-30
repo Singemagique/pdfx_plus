@@ -203,7 +203,8 @@ const HB = {
     rss: 1,
     threads: { raster: 0, recognize: 0 },
     pending: 0,
-    concurrency: 1
+    concurrency: 1,
+    units: { own: 0, helpers: 0 }
   }
 }
 

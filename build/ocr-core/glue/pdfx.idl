@@ -13,5 +13,7 @@ interface TessBaseAPI {
   boolean SetImageFile(long exif, float angle);
   long Recognize(ETEXT_DESC monitor);
   [Const] DOMString GetHOCRText(long page_number);
+  long AnalyseLayout();
+  long LayoutValue(long row, long field);
   void End();
 };

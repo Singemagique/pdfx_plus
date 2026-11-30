@@ -101,11 +101,12 @@ const get = (o: unknown, ...path: string[]): unknown =>
 
 /**
  * Every reason the run fails ([] = pass). `report` is the app's parsed JSON (null when it wrote
- * none). The checks: exit status 0; report ok; a packaged build; the clean300 page matches its
- * recorded replay exactly (digest and text); every tripwire counter exactly 0 and every stub
- * intact; exactly 0 bytes on the utility process's stdout/stderr; the engine not loaded from the
- * asar; the crash phase ok; the shortcut check passed with exactly one send (required, no skip);
- * and in unshare mode, the app's own namespace had only `lo`.
+ * none). The checks: exit status 0; report ok; a packaged build; the clean300 page and the dense
+ * page match their recorded replays exactly (digest and text), and the dense page really was split
+ * (three units read or more; the app checks the exact number and the helpers); every tripwire
+ * counter exactly 0 and every stub intact; exactly 0 bytes on the utility process's stdout/stderr;
+ * the engine not loaded from the asar; the crash phase ok; the shortcut check passed with exactly
+ * one send (required, no skip); and in unshare mode, the app's own namespace had only `lo`.
  */
 export function selftestProblems(report: unknown, run: SelftestRunFacts): string[] {
   const problems: string[] = []
@@ -123,6 +124,15 @@ export function selftestProblems(report: unknown, run: SelftestRunFacts): string
       get(report, 'page', 'textMatches') !== true
     )
       problems.push('the clean300 page does not match the recorded replay exactly')
+    if (
+      get(report, 'dense', 'digestMatches') !== true ||
+      get(report, 'dense', 'textMatches') !== true
+    )
+      problems.push('the dense page does not match its recording exactly')
+    const own = get(report, 'dense', 'units', 'own')
+    const helpers = get(report, 'dense', 'units', 'helpers')
+    if (!(Number(own) + Number(helpers) >= 3))
+      problems.push(`the dense page was not split: ${String(own)} + ${String(helpers)} units read`)
     const tw = get(report, 'heartbeat', 'tripwire')
     if (get(tw, 'process') !== 0 || get(tw, 'raster') !== 0 || get(tw, 'recognize') !== 0)
       problems.push(`tripwire ${JSON.stringify(tw ?? null)}`)

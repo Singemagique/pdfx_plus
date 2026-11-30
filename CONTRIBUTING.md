@@ -124,11 +124,13 @@ Every push to `main` and every PR runs `.github/workflows/ci.yml`:
 2. **Build** matrix on macOS, Windows, and Ubuntu — packages the app with
    code-signing disabled so forks build without secrets, then:
    - runs the packaged app's OCR self-test (`pdfx --ocr-selftest out.json`, via
-     `scripts/ocr-selftest-run.mjs`): a scanned page recognized exactly as recorded, every
-     network tripwire at 0, nothing printed by the engine, a crashed OCR process detected and
-     restarted, and the Recognize Text shortcut pressed on a hidden app window, which must make
-     the main process send the Recognize Text action to the renderer exactly once (Cmd+Shift+R on
-     macOS, Ctrl+Shift+R on Windows and Linux; required on all three, never skipped; the send is
+     `scripts/ocr-selftest-run.mjs`): a scanned page recognized exactly as recorded, a dense page
+     too, split into units that the app's recognize threads really read (with a helper thread
+     when the machine allows two or more), every network tripwire at 0, nothing printed by the
+     engine, a crashed OCR process detected and restarted, and the Recognize Text shortcut
+     pressed on a hidden app window, which must make the main process send the Recognize Text
+     action to the renderer exactly once (Cmd+Shift+R on macOS, Ctrl+Shift+R on Windows and
+     Linux; required on all three, never skipped; the send is
      counted, not delivered, so nothing starts recognizing), with the Document menu's **Recognize
      Text…** item showing that shortcut. On Ubuntu it runs twice, the second time with no network
      at all (`unshare --net`);
@@ -150,7 +152,15 @@ or cross-OS diff blocks the merge all the same. (`OCR cross-OS diff` runs even w
 failed, because GitHub counts a skipped required check as passing.)
 
 `.github/workflows/ocr-bench.yml` runs the slower OCR bench nightly, on demand, and on pull
-requests labelled `ocr`: the seeds × presets × fonts sweep, the calibration check, per-page timing
-on all three OSes (on Windows it fails if a full Letter page of 10 pt text takes more than 6 s, or
-one filled with 6 pt text more than 16 s), and the 1,000-page and 1.5 GiB scale tests. It never
-blocks a merge. Scheduled runs start only from the default branch.
+requests labelled `ocr`:
+
+- the seeds × presets × fonts sweep and the calibration check;
+- per-page timing on all three OSes, through the app's own scheduler with the thread count the
+  runner would get (on Windows it fails if a full Letter page of 10 pt text takes more than 6 s, or
+  one filled with 6 pt text more than 16 s). It assumes mains power and no throttling;
+- dense pages read in units against the same pages read whole: accuracy over seeds and fonts
+  (reported), and the memory of one dense page at four threads, each mode in its own process
+  (reported, but the run fails if no helper thread ran);
+- the 1,000-page and 1.5 GiB scale tests.
+
+It never blocks a merge. Scheduled runs start only from the default branch.

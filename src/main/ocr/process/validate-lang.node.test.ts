@@ -65,6 +65,15 @@ function core(script: Script): { engine: TrialEngine; calls: string[] } {
         GetHOCRText(): string {
           return script.hocr ?? OK_HOCR
         }
+        // A trial never lays a page out: the calls would show up in `calls`.
+        AnalyseLayout(): number {
+          calls.push('AnalyseLayout')
+          return -1
+        }
+        LayoutValue(): number {
+          calls.push('LayoutValue')
+          return -1
+        }
         End(): void {
           calls.push('End')
         }

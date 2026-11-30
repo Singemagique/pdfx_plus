@@ -6,10 +6,27 @@
 //              time and the recognize threads' WASM heap; plus the committed real corpus when
 //              bench/ocr-real/manifest.json exists (it does not yet, §3.9.1).
 //   timing     the §3.9.4 time row's page (letter10pt, a full Letter page of 10 pt text at 300 DPI)
-//              end to end at n = 1 and n = 2 concurrent threads, the R4 small-print page
+//              end to end at n = 1 and n = 2 pages in one job, the R4 small-print page
 //              (smallprint6pt-letter: a Letter page filled with 6 pt text) and smallprint6pt
-//              (reported). Blocking on the Windows runner only: letter10pt median ≤ 6 s at both n,
+//              (reported), THROUGH THE REAL COORDINATOR with this machine's own thread count
+//              (budget.ts `concurrency`, as the app computes it), so a split page's units run on
+//              the helpers the app would give it. Each page is a request to its result; the first
+//              job is also reported cold (threads spawned and engines built inside it). Plus
+//              smallprint6pt-letter read whole (`:no-units`, the same VM) for the A/B.
+//              Blocking on the Windows runner only: letter10pt median ≤ 6 s at both n,
 //              smallprint6pt-letter median ≤ 16 s at n = 1.
+//   ab         the units A/B (1.1.5, unit-plan.ts): the dense presets × seeds × fonts through the
+//              whole pipeline twice, split and read whole (`noUnits`), scored against the
+//              ground truth: means per preset for both, whether the adaptive pass ran and was kept
+//              under each, the units per pass, and the calibration error (ECE, TESS_CALIBRATION) of the
+//              split pages' word confidences against the same pages read whole. Reported.
+//   units-memory  one-page jobs (the case where every other thread is free to help), of
+//              smallprint6pt-letter and of its fax variant (whose adaptive pass is ~17 MP), through
+//              the real coordinator at n = 4 (PDFX_OCR_BENCH_CPUS=6): the process RSS peak (this
+//              Node process playing the utility process). RSS only means something in a fresh
+//              process, so it runs alone and reads ONE mode, PDFX_OCR_BENCH_MEM_MODE=units|whole.
+//              The figures are reported; that helpers ran (and, on the fax page, that its adaptive
+//              pass ran, with at most n − 2 helpers) is asserted, so a run without them is red.
 //   scale      a 1,000-page synthetic scan (PDFX_OCR_SCALE_PAGES) opened, triaged and recognised in
 //              ONE job through the real coordinator, raster thread and recognize threads; this Node
 //              process plays the utility process (its RSS is the budget: ≤ 2.5 GB) and the receiving
@@ -51,6 +68,11 @@ import {
   type SynthGt
 } from '../../../shared/ocr/test-utils/synth'
 import { bundleEntry, type Bundled } from '../test-utils/bundle'
+import { TESS_CALIBRATION, calibrate } from '../../../shared/ocr/calibration'
+import { expectedCalibrationError, type LabelledConf } from '../../../shared/ocr/calibration-fit'
+import { iou } from '../../../shared/ocr/test-utils/metrics'
+import { emBox } from '../../../shared/ocr/test-utils/ocr-eval'
+import type { OcrPage } from '../../../shared/ocr/types'
 import {
   REPO_ROOT,
   disposeBundles,
@@ -62,7 +84,7 @@ import { FakeParent, INIT } from '../test-utils/fake-threads'
 import { pageHarness, type PageHarness, type PageRun } from '../test-utils/page-harness'
 import { PDFIUM_WASM_PATH } from '../test-utils/pdfium-node'
 import { portPair } from '../test-utils/port-pair'
-import { perWorkerBudget, threadOptions } from './budget'
+import { concurrency, defaultBudgets, perWorkerBudget, threadOptions } from './budget'
 import { Coordinator } from './coordinator'
 import { loadEngine } from './engine-node'
 
@@ -120,6 +142,27 @@ const THREADS = Number(
   process.env.PDFX_OCR_BENCH_THREADS ?? Math.max(1, Math.min(4, availableParallelism() >> 1))
 )
 const REPS = Number(process.env.PDFX_OCR_BENCH_REPS ?? 5)
+/** The units A/B's dense pages (quality-presets.ts), seeds and fonts. */
+const AB_PRESETS = list(process.env.PDFX_OCR_BENCH_AB_PRESETS, [
+  'smallprint6pt-letter',
+  'twocol-letter7',
+  'changebar-letter6',
+  'rules-letter7',
+  'smallprint6pt-letter-blur',
+  'smallprint6pt-letter-noise',
+  'smallprint6pt-letter-jpeg35',
+  'smallprint6pt-letter-fax',
+  'smallprint6pt-letter-skew2',
+  'smallprint6pt-letter-rot90',
+  'letter8pt-noise',
+  'title-twocol-letter8',
+  'threecol-letter7-jpeg35',
+  'blocks-letter7'
+])
+const AB_SEEDS = list(process.env.PDFX_OCR_BENCH_AB_SEEDS, range(20)).map(Number)
+const AB_FONTS = list(process.env.PDFX_OCR_BENCH_AB_FONTS, ['helvetica', 'times']) as FontId[]
+/** The app's limits on mains power, nothing throttled. */
+const LIMITS_ON_MAINS = INIT.init.limits
 const SCALE_PAGES = Number(process.env.PDFX_OCR_SCALE_PAGES ?? 1000)
 
 /** §3.9.3 tier 2 budgets for the scale test. */
@@ -198,7 +241,7 @@ async function scoreRun(
   }
 }
 
-describe.runIf(on('sweep') || on('timing'))('tier 2: sweep and timing', () => {
+describe.runIf(on('sweep') || on('ab'))('tier 2: sweep and the units A/B', () => {
   let deps: SynthDeps
   const threads: EngineThread[] = []
   const harnesses: PageHarness[] = []
@@ -327,38 +370,383 @@ describe.runIf(on('sweep') || on('timing'))('tier 2: sweep and timing', () => {
     6 * 3_600_000
   )
 
-  it.runIf(on('timing'))(
-    'times the §3.9.4 page end to end at n = 1 and n = 2',
+  it.runIf(on('ab'))(
+    'units A/B: dense pages split vs read whole',
     async () => {
-      const out: Record<string, unknown> = { platform: process.platform, reps: REPS }
-      for (const preset of ['letter10pt', 'smallprint6pt-letter', 'smallprint6pt']) {
-        const r = await synthesize({ preset, seed: 1 }, deps)
-        const runOnce = (h: PageHarness): Promise<PageRun> =>
-          h.run(r.pdfBytes, r.gt.page, { langs: ['eng'] })
-        await runOnce(harnesses[0]) // warm-up (engine init, first-use costs)
-        const byN: Record<string, unknown> = {}
-        for (const n of [1, 2]) {
-          const ms: number[] = []
-          const rec: number[] = []
-          for (let i = 0; i < REPS; i++) {
-            const runs = await Promise.all(harnesses.slice(0, n).map((h) => runOnce(h)))
-            for (const x of runs) {
-              ms.push(x.ms.total)
-              rec.push(x.ms.recognize)
-            }
-          }
-          byN[`n${n}`] = {
-            median: Math.round(quantile(ms, 0.5)!),
-            p95: Math.round(quantile(ms, 0.95)!),
-            recognizeMedian: Math.round(quantile(rec, 0.5)!)
+      const jobs: { preset: string; seed: number; font: FontId }[] = []
+      for (const preset of AB_PRESETS)
+        for (const font of AB_FONTS) for (const seed of AB_SEEDS) jobs.push({ preset, seed, font })
+      type Side = Omit<PageRow, 'preset' | 'seed' | 'font'> & {
+        adaptiveRan: boolean
+        kept: string
+        units: number[]
+        samples: LabelledConf[]
+      }
+      const rows: { preset: string; seed: number; font: string; units: Side; whole: Side }[] = []
+      let next = 0
+      const t0 = performance.now()
+      const side = async (run: PageRun, gt: SynthGt): Promise<Side> => ({
+        ...(await scoreRun(run, gt)),
+        adaptiveRan: run.second !== null,
+        kept: run.kept,
+        units: [...run.first.outcome.passes, ...(run.second?.outcome.passes ?? [])]
+          .filter((p) => p.units)
+          .map((p) => p.units!),
+        samples: labelWords(run.page, gt)
+      })
+      const worker = async (h: PageHarness): Promise<void> => {
+        for (;;) {
+          const job = jobs[next++]
+          if (!job) return
+          const r = await synthesize(job, deps)
+          const o = { langs: ['eng'] }
+          const units = await side(await h.run(r.pdfBytes, r.gt.page, o), r.gt)
+          const whole = await side(
+            await h.run(r.pdfBytes, r.gt.page, { ...o, noUnits: true }),
+            r.gt
+          )
+          rows.push({ ...job, units, whole })
+        }
+      }
+      await Promise.all(harnesses.slice(0, THREADS).map((h) => worker(h)))
+      const presets: Record<string, unknown> = {}
+      for (const p of AB_PRESETS) {
+        const pr = rows.filter((r) => r.preset === p)
+        if (pr.length === 0) continue
+        const of = (from: typeof rows, k: 'units' | 'whole'): Record<string, unknown> => {
+          const s = from.map((r) => r[k])
+          const m = (f: (x: Side) => number | null): number | null =>
+            round(mean(s.map(f).filter((v): v is number => v !== null)), 5)
+          const samples = s.flatMap((x) => x.samples)
+          return {
+            recall: m((x) => x.recall),
+            recallMin: round(Math.min(...s.map((x) => x.recall)), 4),
+            hitOnTarget: m((x) => x.hitOnTarget),
+            cer: m((x) => x.cer),
+            wer: m((x) => x.wer),
+            medianIou: m((x) => x.medianIou),
+            joins: s.reduce((a, x) => a + x.joins, 0),
+            doubleNewlines: s.reduce((a, x) => a + x.doubleNewlines, 0),
+            adaptiveRan: s.filter((x) => x.adaptiveRan).length,
+            adaptiveKept: s.filter((x) => x.kept === 'adaptive').length,
+            ece: samples.length
+              ? round(
+                  expectedCalibrationError(samples, (c) => calibrate(TESS_CALIBRATION, c)!),
+                  5
+                )
+              : null,
+            words: samples.length,
+            msMedian: quantile(
+              s.map((x) => x.ms),
+              0.5
+            )
           }
         }
-        out[preset] = { pixels: r.raster.width * r.raster.height, words: r.gt.words.length, ...byN }
+        const split = pr.filter((r) => r.units.units.length > 0)
+        presets[p] = {
+          pages: pr.length,
+          pagesSplit: split.length,
+          unitsPerPass: [...new Set(split.flatMap((r) => r.units.units))].sort((a, b) => a - b),
+          // Every page, unsplit ones included (they read identically, so they dilute a delta).
+          units: of(pr, 'units'),
+          whole: of(pr, 'whole'),
+          // Only the pages that split, the same pages on both sides: the real A/B, and the ECE.
+          splitOnly: split.length ? { units: of(split, 'units'), whole: of(split, 'whole') } : null,
+          splitByFont: Object.fromEntries(
+            AB_FONTS.map((f) => [
+              f,
+              `${split.filter((r) => r.font === f).length}/${pr.filter((r) => r.font === f).length}`
+            ])
+          ),
+          // Pages where only one of the two reads RAN the adaptive pass, and pages where they KEPT
+          // different passes. Splitting moves a first read's score a little, and the adaptive read
+          // is kept on any higher score (page-plan.ts keepAdaptive), so a small move can decide it.
+          adaptiveFlips: pr.filter((r) => r.units.adaptiveRan !== r.whole.adaptiveRan).length,
+          keptFlips: pr.filter((r) => r.units.kept !== r.whole.kept).length
+        }
+      }
+      write('ab', {
+        engineThreads: THREADS,
+        seeds: AB_SEEDS,
+        fonts: AB_FONTS,
+        pages: rows.length,
+        ms: Math.round(performance.now() - t0),
+        presets,
+        // Per page, numbers only (no words): so a result can be sliced again without a rerun.
+        rows: rows.map(({ units, whole, ...job }) => {
+          const { samples: _u, ...u } = units
+          const { samples: _w, ...w } = whole
+          return { ...job, units: u, whole: w }
+        })
+      })
+      expect(rows.length).toBeGreaterThan(0)
+    },
+    12 * 3_600_000
+  )
+})
+
+/** Greedy one-to-one match of OCR words to GT words by em-box IoU; correct = same NFC text. */
+function labelWords(page: OcrPage, gt: SynthGt): LabelledConf[] {
+  const hyp: { t: string; box: ReturnType<typeof emBox>; conf: number | null }[] = []
+  for (const l of page.lines)
+    for (const w of l.words) hyp.push({ t: w.t, box: emBox(w, l), conf: w.conf })
+  const pairs: { i: number; j: number; v: number }[] = []
+  for (let i = 0; i < hyp.length; i++)
+    for (let j = 0; j < gt.words.length; j++) {
+      const v = iou(hyp[i].box, gt.words[j].box)
+      if (v > 0.3) pairs.push({ i, j, v })
+    }
+  pairs.sort((a, b) => b.v - a.v)
+  const usedH = new Set<number>()
+  const usedG = new Set<number>()
+  const match = new Map<number, number>()
+  for (const p of pairs) {
+    if (usedH.has(p.i) || usedG.has(p.j)) continue
+    usedH.add(p.i)
+    usedG.add(p.j)
+    match.set(p.i, p.j)
+  }
+  const out: LabelledConf[] = []
+  hyp.forEach((h, i) => {
+    if (h.conf === null || h.conf < 0) return
+    const j = match.get(i)
+    out.push({
+      conf: h.conf,
+      correct: j !== undefined && gt.words[j].t.normalize('NFC') === h.t.normalize('NFC')
+    })
+  })
+  return out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The coordinator with its real threads, this process playing the utility process (as
+// selftest.ocr.test.ts runs it): the timing gate and the units memory run.
+
+/** This machine as the app sees it (budget.ts `concurrency`); PDFX_OCR_BENCH_CPUS overrides. */
+function thisSystem(): { totalmem: number; availableMemory: number; cpus: number } {
+  const avail = (process as { availableMemory?: () => number }).availableMemory?.()
+  return {
+    totalmem: totalmem(),
+    availableMemory: avail && avail > 0 ? avail : totalmem() / 2,
+    cpus: Number(process.env.PDFX_OCR_BENCH_CPUS ?? availableParallelism())
+  }
+}
+
+interface RealCoordinator {
+  c: Coordinator
+  /** Pages sent to the raster thread so far (a page with an adaptive pass counts twice). */
+  renders(): number
+  connect(): { got: FromOcr[]; post: (m: unknown) => void; close: () => void }
+  heartbeat(): Promise<Heartbeat>
+  dispose(): void
+}
+
+async function realCoordinator(o: { noUnits?: boolean } = {}): Promise<RealCoordinator> {
+  const raster = await bundleEntry(here('./raster-thread.ts'), {
+    alias: {
+      '@embedpdf/pdfium': here('../../../../node_modules/@embedpdf/pdfium/dist/index.cjs')
+    }
+  })
+  const recognize = await bundleEntry(here('./recognize-thread.ts'))
+  const parent = new FakeParent()
+  let renders = 0
+  const c = new Coordinator({
+    parent,
+    spawnRaster: () => {
+      const w = new Worker(raster.file, threadOptions())
+      return {
+        postMessage: (m: unknown, transfer?: readonly ArrayBuffer[]) => {
+          if ((m as { type?: string }).type === 'render') renders++
+          w.postMessage(m, transfer as ArrayBuffer[] | undefined)
+        },
+        on: (event: string, listener: Parameters<Worker['on']>[1]) => w.on(event, listener),
+        terminate: () => w.terminate()
+      }
+    },
+    spawnRecognize: () => new Worker(recognize.file, threadOptions()),
+    loadPdfium: async () => WebAssembly.compile(await readFile(PDFIUM_WASM_PATH)),
+    loadEngine,
+    system: thisSystem,
+    tripwire: () => 0,
+    tripwireIntact: () => true,
+    electronNet: () => [],
+    selfCheck: () => ({ checked: [], failed: [] }),
+    rss: () => process.memoryUsage.rss(),
+    exit: () => {},
+    ...(o.noUnits ? { noUnits: true } : {})
+  })
+  parent.send({ init: { ...INIT.init, paths: nodeModulesEnginePaths() } })
+  return {
+    c,
+    renders: () => renders,
+    connect() {
+      const [coordinatorEnd, mainEnd] = portPair()
+      parent.send({ port: {} }, [coordinatorEnd])
+      const got: FromOcr[] = []
+      mainEnd.on('message', (e: { data: unknown }) => got.push(e.data as FromOcr))
+      return { got, post: (m) => mainEnd.postMessage(m), close: () => mainEnd.close() }
+    },
+    async heartbeat() {
+      const n = parent.sent.length
+      parent.send({ heartbeat: {} })
+      for (let i = 0; i < 1000; i++) {
+        const hb = parent.sent.slice(n).find((m) => 'heartbeat' in (m as object))
+        if (hb) return (hb as { heartbeat: Heartbeat }).heartbeat
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      throw new Error('no heartbeat')
+    },
+    dispose() {
+      c.dispose()
+      raster.dispose()
+      recognize.dispose()
+    }
+  }
+}
+
+async function until(pred: () => boolean, ms: number): Promise<void> {
+  const end = Date.now() + ms
+  while (!pred()) {
+    if (Date.now() > end) throw new Error('timed out')
+    await new Promise((r) => setTimeout(r, 20))
+  }
+}
+
+/** `pages` copies of each page (in order) as one PDF. */
+async function concat(pdfs: Uint8Array[], copies: number): Promise<Uint8Array> {
+  const doc = await PDFDocument.create()
+  for (const bytes of pdfs) {
+    const src = await PDFDocument.load(bytes)
+    for (let i = 0; i < copies; i++) {
+      const [p] = await doc.copyPages(src, [0])
+      doc.addPage(p)
+    }
+  }
+  return doc.save({ useObjectStreams: false })
+}
+
+let jobSeq = 0
+/**
+ * One recognize job for `pages` of an open, triaged source: each page's ms from the request to
+ * its result, and the job's wall time.
+ */
+async function timeJob(
+  port: ReturnType<RealCoordinator['connect']>,
+  src: string,
+  pages: number[],
+  frame: { width: number; height: number }
+): Promise<{ pageMs: number[]; jobMs: number; statuses: string[] }> {
+  const jobId = `j${++jobSeq}`
+  const from = port.got.length
+  const t0 = performance.now()
+  const at = new Map<number, number>()
+  const statuses: string[] = []
+  port.post({
+    recognize: {
+      jobId,
+      src,
+      pages: pages.map((index) => ({ index, userUnit: 1, ...frame })),
+      opts: { langs: ['eng'] }
+    }
+  })
+  await until(() => {
+    for (const m of port.got.slice(from))
+      if ('result' in m && m.result.jobId === jobId && !at.has(m.result.index)) {
+        at.set(m.result.index, performance.now() - t0)
+        statuses.push(m.result.page.status)
+      }
+    return port.got.slice(from).some((m) => 'jobDone' in m && m.jobDone.jobId === jobId)
+  }, 1_800_000)
+  return { pageMs: pages.map((p) => at.get(p)!), jobMs: performance.now() - t0, statuses }
+}
+
+async function openTriaged(
+  port: ReturnType<RealCoordinator['connect']>,
+  src: string,
+  bytes: Uint8Array,
+  pages: number
+): Promise<void> {
+  port.post({ open: { src, bytes } })
+  await until(() => port.got.some((m) => 'opened' in m && m.opened.src === src), 120_000)
+  port.post({ triage: { src, pages: Array.from({ length: pages }, (_, i) => i) } })
+  await until(
+    () => port.got.some((m) => 'triaged' in m && m.triaged.src === src && m.triaged.done),
+    600_000
+  )
+}
+
+describe.runIf(on('timing') || on('units-memory'))('tier 2: through the coordinator', () => {
+  let deps: SynthDeps
+  beforeAll(async () => {
+    deps = await loadNodeSynthDeps()
+  })
+  afterAll(() => disposeBundles())
+
+  it.runIf(on('timing'))(
+    'times the §3.9.4 pages end to end at n = 1 and n = 2 (this machine’s threads)',
+    async () => {
+      const sys = thisSystem()
+      const threadsApp = concurrency(sys, LIMITS_ON_MAINS, defaultBudgets(process.platform))
+      const out: Record<string, unknown> = {
+        platform: process.platform,
+        reps: REPS,
+        cpus: sys.cpus,
+        recognizeThreads: threadsApp
+      }
+      // PDFX_OCR_BENCH_TIMING_ROWS times other rows (reported; the gates need the defaults).
+      for (const key of list(process.env.PDFX_OCR_BENCH_TIMING_ROWS, [
+        'smallprint6pt-letter',
+        'letter10pt',
+        'smallprint6pt',
+        'smallprint6pt-letter:no-units'
+      ])) {
+        const [preset, mode] = key.split(':')
+        const r = await synthesize({ preset, seed: 1 }, deps)
+        // A fresh coordinator per row: its first job is the cold one (threads, engines).
+        const rc = await realCoordinator({ noUnits: mode === 'no-units' })
+        try {
+          const port = rc.connect()
+          await openTriaged(port, 'p', await concat([r.pdfBytes], 2), 2)
+          const cold = await timeJob(port, 'p', [0], r.gt.page)
+          const byN: Record<string, unknown> = {}
+          for (const n of [1, 2]) {
+            const ms: number[] = []
+            const job: number[] = []
+            for (let i = 0; i < REPS; i++) {
+              const t = await timeJob(
+                port,
+                'p',
+                Array.from({ length: n }, (_, k) => k),
+                r.gt.page
+              )
+              expect(t.statuses.every((s) => s === 'ok')).toBe(true)
+              ms.push(...t.pageMs)
+              job.push(t.jobMs)
+            }
+            byN[`n${n}`] = {
+              median: Math.round(quantile(ms, 0.5)!),
+              p95: Math.round(quantile(ms, 0.95)!),
+              jobMedian: Math.round(quantile(job, 0.5)!)
+            }
+          }
+          const hb = await rc.heartbeat()
+          out[key] = {
+            pixels: r.raster.width * r.raster.height,
+            words: r.gt.words.length,
+            coldMs: Math.round(cold.pageMs[0]),
+            concurrency: hb.concurrency,
+            threadsAlive: hb.threads.recognize,
+            ...byN
+          }
+          port.close()
+        } finally {
+          rc.dispose()
+        }
       }
       write(`timing-${process.platform}`, out)
       const median = (preset: string, n: string): number =>
         (out[preset] as Record<string, { median: number }>)[n].median
-      if (process.platform === 'win32') {
+      if (process.platform === 'win32' && !process.env.PDFX_OCR_BENCH_TIMING_ROWS) {
         for (const n of ['n1', 'n2'])
           expect.soft(median('letter10pt', n), `letter10pt ${n}`).toBeLessThanOrEqual(TIME_GATE_MS)
         // The R4 row binds a single page (n = 1); n = 2 is reported.
@@ -366,6 +754,65 @@ describe.runIf(on('sweep') || on('timing'))('tier 2: sweep and timing', () => {
           .soft(median('smallprint6pt-letter', 'n1'), 'smallprint6pt-letter n1')
           .toBeLessThanOrEqual(SMALLPRINT_GATE_MS)
       }
+    },
+    3_600_000
+  )
+
+  it.runIf(on('units-memory'))(
+    'units memory: one dense page at a time, every other thread free to help',
+    async () => {
+      const mode = process.env.PDFX_OCR_BENCH_MEM_MODE === 'whole' ? 'whole' : 'units'
+      const out: Record<string, unknown> = {
+        platform: process.platform,
+        mode,
+        perWorkerBudget: perWorkerBudget(process.platform)
+      }
+      for (const preset of ['smallprint6pt-letter', 'smallprint6pt-letter-fax']) {
+        const fax = preset.endsWith('-fax')
+        const { pdfBytes, gt } = await synthesize({ preset, seed: 1 }, deps)
+        const rc = await realCoordinator({ noUnits: mode === 'whole' })
+        try {
+          const port = rc.connect()
+          await openTriaged(port, 'm', pdfBytes, 1)
+          const before = process.memoryUsage.rss()
+          let peak = before
+          const helpers = { first: 0, adaptive: 0 }
+          const sampler = setInterval(() => {
+            peak = Math.max(peak, process.memoryUsage.rss())
+            const phase = rc.renders() > 1 ? 'adaptive' : 'first'
+            helpers[phase] = Math.max(helpers[phase], rc.c.snapshot().helpers)
+          }, 50)
+          const t = await timeJob(port, 'm', [0], gt.page)
+          clearInterval(sampler)
+          const n = (await rc.heartbeat()).concurrency
+          const adaptiveRan = rc.renders() > 1
+          out[preset] = {
+            concurrency: n,
+            statuses: t.statuses,
+            jobMs: Math.round(t.jobMs),
+            adaptiveRan,
+            helpersPeak: helpers,
+            rssBefore: before,
+            rssPeak: peak,
+            rssGrowth: peak - before
+          }
+          expect.soft(t.statuses, `${preset} status`).toEqual(['ok'])
+          expect.soft(n, `${preset} n (PDFX_OCR_BENCH_CPUS=6 and the memory for 4)`).toBe(4)
+          expect.soft(adaptiveRan, `${preset} adaptive pass`).toBe(fax)
+          if (mode === 'units') {
+            expect.soft(helpers.first, `${preset} helpers`).toBeGreaterThan(0)
+            if (fax) {
+              // Over 12 MP: at most n − 2 helpers beside the page's own thread.
+              expect.soft(helpers.adaptive, 'fax adaptive helpers').toBeGreaterThan(0)
+              expect.soft(helpers.adaptive, 'fax adaptive helpers').toBeLessThanOrEqual(n - 2)
+            }
+          } else expect.soft(helpers, `${preset} read whole`).toEqual({ first: 0, adaptive: 0 })
+          port.close()
+        } finally {
+          rc.dispose()
+        }
+      }
+      write(`units-memory-${mode}`, out)
     },
     3_600_000
   )

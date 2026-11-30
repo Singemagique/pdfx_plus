@@ -59,6 +59,18 @@ interface Spec extends PipelineSpec {
   orientation?: 0 | 90 | 180 | 270
   /** Whether the first result must skip the adaptive pass or take it (§3.4.3's skip rule). */
   adaptive?: 'skip' | 'run'
+  /**
+   * 1.1.5 units: pass 1 must be split into at least this many units, or (0) laid out and read
+   * whole reusing that layout. `cer0`: the copy text must be exact (the reading order across units).
+   */
+  units?: number
+  cer0?: boolean
+  /**
+   * Another spec's page read whole (`noUnits`): recorded by `yarn ocr:record` only, for the
+   * tier-0 A/B gates (pipeline-replay.node.test.ts), never run live in tier 1 (it would double the
+   * dense pages' time; every other preset already runs that path).
+   */
+  recordOnly?: boolean
 }
 const spec = (id: string, group: Group, extra: Partial<Spec> = {}): Spec => ({
   id,
@@ -107,7 +119,16 @@ export const PIPELINE_SPECS: Spec[] = [
   spec('smallprint6pt', 'reported', { adaptive: 'skip' }),
   spec('smallprint6pt-blur', 'reported', { adaptive: 'skip' }),
   spec('smallprint6pt-fax', 'reported', { adaptive: 'run' }),
-  spec('margin-label', 'reported')
+  spec('margin-label', 'reported'),
+  // 1.1.5: dense pages, their passes split into units (unit-plan.ts), each with the whole read of
+  // the same page recorded beside it for the tier-0 A/B.
+  spec('smallprint6pt-letter', 'g98', { orientation: 0, adaptive: 'skip', units: 2 }),
+  spec('twocol-letter7', 'g98', { orientation: 0, units: 2, cer0: true }),
+  spec('changebar-letter6', 'g98', { orientation: 0, units: 2 }),
+  spec('rules-letter7', 'g98', { orientation: 0, units: 0 }),
+  ...['smallprint6pt-letter', 'twocol-letter7', 'changebar-letter6', 'rules-letter7'].map((p) =>
+    spec(`${p}-whole`, 'g98', { preset: p, noUnits: true, recordOnly: true })
+  )
 ]
 
 const GATES = { g98: 0.98, g90: 0.9, hitOnTarget: 0.95, medianIou: 0.8 } as const
@@ -199,11 +220,12 @@ describe('tier 1: the PR6 pipeline on the synth presets (§3.9.4)', () => {
   }
 
   for (const s of PIPELINE_SPECS)
-    it(s.id, async () => {
+    it.skipIf(s.recordOnly && !RECORD)(s.id, async () => {
       const r = await synthOf(s)
       const run = await harness.run(r.pdfBytes, r.gt.page, {
         langs: s.langs,
         record: true,
+        ...(s.noUnits ? { noUnits: true } : {}),
         ...(s.editRotation ? { editRotation: s.editRotation } : {})
       })
       // Privacy and silence: the thread's tripwire never fired, the engine printed nothing.
@@ -283,6 +305,20 @@ describe('tier 1: the PR6 pipeline on the synth presets (§3.9.4)', () => {
         expect.soft(run.page.orientation, `${s.id} orientation`).toBe(s.orientation)
       if (s.adaptive)
         expect.soft(run.second ? 'run' : 'skip', `${s.id} adaptive pass`).toBe(s.adaptive)
+      if (s.units !== undefined) {
+        const pass1 = run.first.outcome.passes.find((p) => p.id === 'pass1')!
+        row.units = pass1.units ?? 0
+        if (s.units > 0)
+          expect.soft(pass1.units ?? 0, `${s.id} units`).toBeGreaterThanOrEqual(s.units)
+        else
+          expect
+            .soft(
+              run.recognitions.map((x) => x.kind ?? 'recognize'),
+              `${s.id} laid out, then read whole`
+            )
+            .toContain('laid-out')
+      }
+      if (s.cer0) expect.soft(sc.cer, `${s.id} CER (reading order)`).toBe(0)
       // The user's own turn is tried first: an upright read in pass 1, no band test.
       if (s.editRotation)
         expect

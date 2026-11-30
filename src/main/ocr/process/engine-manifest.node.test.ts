@@ -102,12 +102,12 @@ describe('OCR packaging', () => {
 
   it('the design pins (§3.2.1) are the manifest', () => {
     expect(ENGINE_CORE.wasm.sha256).toBe(
-      '018024fe00456ae346f15479252103813beae659e326922f7f4bee2387a7aa48'
+      'c45b446e5cea84c27a5dbc6bf046134562d3bb9aba4ed6ec1c769980b1482749'
     )
     expect(ENGINE_CORE.js.sha256).toBe(
-      'afb73b41ad0c20677004dbc576543dbd1c02ded553266163a7d7bce794ef82fd'
+      'b9695d7d55ac38c17492f430b499a0f2eba5d6e9a22ff630651559284a0997da'
     )
-    expect(ENGINE_CORE.wasm.bytes + ENGINE_CORE.js.bytes).toBe(1_721_814)
+    expect(ENGINE_CORE.wasm.bytes + ENGINE_CORE.js.bytes).toBe(1_723_196)
     expect(BUNDLED_LANGS).toEqual(['eng', 'deu', 'fra', 'spa'])
     expect(Object.values(ENGINE_DATA).reduce((n, d) => n + d.bytes, 0)).toBe(7_093_571)
   })

@@ -399,7 +399,8 @@ describe('main ⇄ coordinator', () => {
       rss: 90_000_000,
       threads: { raster: 1, recognize: 2 },
       pending: 4,
-      concurrency: 2
+      concurrency: 2,
+      units: { own: 3, helpers: 9 }
     }
     const selfCheck = { checked: ['process._linkedBinding', 'dns.promises.Resolver'], failed: [] }
     for (const m of [
@@ -420,6 +421,10 @@ describe('main ⇄ coordinator', () => {
       parseOcrToMain({ heartbeat: { ...hb, tripwire: { process: -1, raster: 0, recognize: 0 } } })
     )
     rejects(() => parseOcrToMain({ heartbeat: { ...hb, log: 'page text' } }))
+    rejects(() => parseOcrToMain({ heartbeat: { ...hb, units: { own: -1, helpers: 0 } } }))
+    rejects(() =>
+      parseOcrToMain({ heartbeat: { ...hb, units: { own: 0, helpers: 0, text: 'page text' } } })
+    )
     rejects(() => parseOcrToMain({ ready: {} }))
     rejects(() => parseOcrToMain({ ready: { tripwire: 0, electronNet: ['download'], selfCheck } }))
     rejects(() => parseOcrToMain({ ready: { tripwire: 0, electronNet: [] } }), /missing selfCheck/)
@@ -447,7 +452,8 @@ describe('unknown keys named after Object.prototype members', () => {
     rss: 1,
     threads: { raster: 0, recognize: 0 },
     pending: 0,
-    concurrency: 1
+    concurrency: 1,
+    units: { own: 0, helpers: 0 }
   }
   const limits = { onBattery: false, thermal: 'nominal', speedLimit: 100, divisor: 1 }
 

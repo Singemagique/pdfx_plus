@@ -30,14 +30,21 @@ interface FakeScript {
   recognizeRc?: number
   hocr?: string
   stderrDuringRecognize?: string[]
-  quitIn?: 'Init' | 'Recognize'
-  abortIn?: 'Recognize'
+  /** printErr lines while the image is loaded (SetImageFile), before Recognize. */
+  stderrDuringLoad?: string[]
+  quitIn?: 'Init' | 'Recognize' | 'AnalyseLayout'
+  abortIn?: 'Recognize' | 'AnalyseLayout'
   /** The RuntimeError message of `abortIn` (default: the bare abort this build throws). */
   abortMessage?: string
   /** Recognize throws this instead (e.g. a RangeError from the glue). */
   throwInRecognize?: Error
   /** SetImageFile reports that no 8-bit image was set. */
   imageRejected?: boolean
+  /** What LayoutValue reads: [kind, type, left, top, right, bottom] per row (absent: no layout). */
+  layoutRows?: number[][]
+  /** Rows AnalyseLayout counts beyond `layoutRows` (LayoutValue gives −1 for them). */
+  phantomRows?: number
+  stderrDuringLayout?: string[]
 }
 
 function fake(script: FakeScript = {}) {
@@ -69,7 +76,19 @@ function fake(script: FakeScript = {}) {
       }
       SetImageFile(): boolean {
         calls.push('setImageFile')
+        for (const l of script.stderrDuringLoad ?? []) o.printErr(l)
         return script.imageRejected !== true
+      }
+      AnalyseLayout(): number {
+        calls.push('analyseLayout')
+        for (const l of script.stderrDuringLayout ?? []) o.printErr(l)
+        if (script.quitIn === 'AnalyseLayout') quit(7)
+        if (script.abortIn === 'AnalyseLayout')
+          throw new WebAssembly.RuntimeError(script.abortMessage ?? 'Aborted()')
+        return script.layoutRows ? script.layoutRows.length + (script.phantomRows ?? 0) : -1
+      }
+      LayoutValue(row: number, field: number): number {
+        return script.layoutRows?.[row]?.[field] ?? -1
       }
       Recognize(): number {
         calls.push('recognize')
@@ -111,7 +130,7 @@ function fake(script: FakeScript = {}) {
       TessBaseAPI: Api
     }
   }
-  return { factory, calls, files, opts: () => opts }
+  return { factory, calls, files, script, opts: () => opts }
 }
 
 const IMG = { width: 3, height: 2, data: new Uint8Array([0, 1, 2, 3, 4, 5]) }
@@ -170,8 +189,9 @@ describe('createTess', () => {
       'set:thresholding_method=0',
       'write:/input',
       'setImageFile',
-      'recognize',
-      'unlink:/input'
+      // Decoded by then: the PGM copy is not held through the recognition.
+      'unlink:/input',
+      'recognize'
     ])
   })
 
@@ -244,6 +264,15 @@ describe('createTess', () => {
     expect(() => t2.recognize(IMG, fullPageParams(300))).toThrow(
       expect.objectContaining({ kind: 'oom' })
     )
+    // The same when it failed while the image was loaded, before Recognize.
+    const loading = fake({ hocr: '', stderrDuringLoad: leptonica })
+    const t2b = await createTess(
+      { factory: loading.factory, wasmModule: EMPTY_WASM, traineddata: DATA },
+      ['eng']
+    )
+    expect(() => t2b.recognize(IMG, fullPageParams(300))).toThrow(
+      expect.objectContaining({ kind: 'oom' })
+    )
     // Empty hOCR without an allocation failure is still a failure, never "no text".
     const quiet = fake({ hocr: '' })
     const t3 = await createTess(
@@ -277,7 +306,23 @@ describe('createTess', () => {
       expect.objectContaining({ kind: 'params', name: 'TessError' })
     )
     expect(f.calls).toContain('setImageFile')
+    expect(f.calls).toContain('unlink:/input')
     expect(f.calls).not.toContain('recognize')
+    expect(tess.broken).toBe(true)
+  })
+
+  it('an image refused because an allocation failed is OOM-shaped', async () => {
+    const f = fake({
+      imageRejected: true,
+      stderrDuringLoad: ['Error in pixCreateNoInit: pixdata_malloc fail for data']
+    })
+    const tess = await createTess(
+      { factory: f.factory, wasmModule: EMPTY_WASM, traineddata: DATA },
+      ['eng']
+    )
+    expect(() => tess.recognize(IMG, fullPageParams(300))).toThrow(
+      expect.objectContaining({ kind: 'oom', name: 'OcrOutOfMemory' })
+    )
     expect(tess.broken).toBe(true)
   })
 
@@ -298,12 +343,30 @@ describe('createTess', () => {
 
   it('an abort or glue error that is an allocation failure is OOM-shaped (and resets the exit code)', async () => {
     const cases: Array<[string, FakeScript]> = [
+      // The allocation failed while the image was loaded; only Recognize then aborts.
+      [
+        'printErr malloc fail while loading, then a bare Aborted()',
+        {
+          abortIn: 'Recognize',
+          stderrDuringLoad: ['Error in pixCreateNoInit: pixdata_malloc fail for data']
+        }
+      ],
       // A failed operator new: the bare abort, but Leptonica said why on printErr first.
       [
         'printErr malloc fail, then a bare Aborted()',
         {
           abortIn: 'Recognize',
           stderrDuringRecognize: ['Error in pixCreateNoInit: pixdata_malloc fail for data']
+        }
+      ],
+      [
+        'printErr malloc fail, far more lines than the ring keeps, then a bare Aborted()',
+        {
+          abortIn: 'Recognize',
+          stderrDuringRecognize: [
+            'Error in pixCreateNoInit: pixdata_malloc fail for data',
+            ...new Array<string>(100).fill('Error in pixGetWidth: pix not defined')
+          ]
         }
       ],
       [
@@ -421,6 +484,182 @@ describe('createTess', () => {
     expect(() => tess.recognize(IMG, { ...fullPageParams(300), bogus_param: 1 } as never)).toThrow(
       expect.objectContaining({ kind: 'params' })
     )
+  })
+})
+
+describe('layout (units)', () => {
+  // [kind, type, left, top, right, bottom] (build/ocr-core/glue/wrapper.cpp), inside BIG.
+  const BIG = { width: 300, height: 120, data: new Uint8Array(300 * 120) }
+  const ROWS = [
+    [0, 1, 10, 20, 300, 80],
+    [1, 1, 10, 20, 300, 40],
+    [1, 1, 10, 50, 290, 80],
+    [0, 12, 0, 90, 300, 92], // a block without a line
+    [0, 2, 10, 100, 200, 120],
+    [1, 2, 10, 100, 200, 120]
+  ]
+  const start = async (script: FakeScript) => {
+    const f = fake({ hocr: '<laid-out/>', ...script })
+    const tess = await createTess(
+      { factory: f.factory, wasmModule: EMPTY_WASM, traineddata: DATA },
+      ['eng']
+    )
+    return { f, tess }
+  }
+
+  it('returns blocks and lines in order, from the image it just loaded', async () => {
+    const { f, tess } = await start({ layoutRows: ROWS })
+    expect(tess.layout(BIG, fullPageParams(300))).toEqual([
+      {
+        type: 1,
+        box: { x0: 10, y0: 20, x1: 300, y1: 80 },
+        lines: [
+          { x0: 10, y0: 20, x1: 300, y1: 40 },
+          { x0: 10, y0: 50, x1: 290, y1: 80 }
+        ]
+      },
+      { type: 12, box: { x0: 0, y0: 90, x1: 300, y1: 92 }, lines: [] },
+      {
+        type: 2,
+        box: { x0: 10, y0: 100, x1: 200, y1: 120 },
+        lines: [{ x0: 10, y0: 100, x1: 200, y1: 120 }]
+      }
+    ])
+    // The parameters are set and the PGM is written, loaded and unlinked before the layout runs.
+    expect(f.calls.slice(f.calls.indexOf('set:tessedit_pageseg_mode=3'))).toEqual([
+      'set:tessedit_pageseg_mode=3',
+      'set:user_defined_dpi=300',
+      'set:preserve_interword_spaces=1',
+      'set:hocr_char_boxes=1',
+      'set:thresholding_method=0',
+      'write:/input',
+      'setImageFile',
+      'unlink:/input',
+      'analyseLayout'
+    ])
+    expect(tess.broken).toBe(false)
+  })
+
+  it('recognizeLaidOut only straight after a layout (any other call in between refuses)', async () => {
+    const { f, tess } = await start({ layoutRows: ROWS })
+    expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
+    tess.layout(BIG, fullPageParams(300))
+    const n = f.calls.filter((c) => c === 'recognize').length
+    expect(tess.recognizeLaidOut()).toEqual({ hocr: '<laid-out/>', stderrLines: 0 })
+    expect(f.calls.filter((c) => c === 'recognize').length).toBe(n + 1)
+    expect(f.calls.filter((c) => c === 'setImageFile').length).toBe(1) // no second load
+    // Once only, and never after another recognition.
+    expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
+    tess.layout(BIG, fullPageParams(300))
+    tess.recognize(BIG, fullPageParams(300))
+    expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
+    expect(tess.broken).toBe(false)
+  })
+
+  it('no layout (−1): null, nothing to reuse, engine intact', async () => {
+    const { tess } = await start({})
+    expect(tess.layout(BIG, fullPageParams(300))).toBeNull()
+    expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
+    expect(tess.broken).toBe(false)
+    expect(tess.recognize(BIG, fullPageParams(300)).hocr).toBe('<laid-out/>')
+    // After a good layout too: the good one is gone with its image.
+    const { f, tess: t } = await start({ layoutRows: ROWS })
+    t.layout(BIG, fullPageParams(300))
+    f.script.layoutRows = undefined
+    expect(t.layout(BIG, fullPageParams(300))).toBeNull()
+    expect(() => t.recognizeLaidOut()).toThrow(/fresh layout/)
+  })
+
+  it('a layout with no rows is an empty layout, not null', async () => {
+    const { tess } = await start({ layoutRows: [] })
+    expect(tess.layout(BIG, fullPageParams(300))).toEqual([])
+    expect(tess.recognizeLaidOut().hocr).toBe('<laid-out/>')
+  })
+
+  it.each<[string, FakeScript]>([
+    ['more rows than there are', { layoutRows: ROWS, phantomRows: 1 }],
+    ['a short row', { layoutRows: [[0, 1, 10, 20, 30]] }],
+    ['a kind that is neither', { layoutRows: [ROWS[0], [2, 1, 10, 20, 30, 40]] }],
+    ['a line before any block', { layoutRows: [[1, 1, 10, 20, 30, 40]] }],
+    ['a line of another type than its block', { layoutRows: [ROWS[0], [1, 2, 10, 20, 30, 40]] }],
+    ['a negative type', { layoutRows: [[0, -1, 10, 20, 30, 40]] }],
+    ['an unknown type', { layoutRows: [[0, 15, 10, 20, 30, 40]] }],
+    ['a box left of the image', { layoutRows: [[0, 1, -1, 20, 30, 40]] }],
+    ['a box above the image', { layoutRows: [[0, 1, 10, -1, 30, 40]] }],
+    ['a box right of the image', { layoutRows: [[0, 1, 10, 20, 301, 40]] }],
+    ['a box below the image', { layoutRows: [[0, 1, 10, 20, 30, 121]] }],
+    ['a box that ends left of its start', { layoutRows: [[0, 1, 31, 20, 30, 40]] }],
+    ['a box that ends above its start', { layoutRows: [[0, 1, 10, 41, 30, 40]] }]
+  ])('refuses %s: an abort-kind failure, and the engine is not used again', async (_, script) => {
+    const { f, tess } = await start(script)
+    expect(() => tess.layout(BIG, fullPageParams(300))).toThrow(
+      expect.objectContaining({ kind: 'abort', message: expect.stringMatching(/malformed/) })
+    )
+    expect(tess.broken).toBe(true)
+    expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
+    expect(f.calls).not.toContain('recognize')
+  })
+
+  const MALLOC = 'Error in pixCreateNoInit: pixdata_malloc fail for data'
+  /** More lines than the ring keeps: what one failed allocation can print after its own. */
+  const NOISE = new Array<string>(100).fill('Error in pixGetWidth: pix not defined')
+
+  it.each<[string, FakeScript]>([
+    ['in a layout that came back', { layoutRows: ROWS, stderrDuringLayout: [MALLOC] }],
+    ['in no layout', { stderrDuringLayout: [MALLOC] }],
+    ['while loading', { layoutRows: ROWS, stderrDuringLoad: [MALLOC] }],
+    ['and the image was refused', { imageRejected: true, stderrDuringLoad: [MALLOC] }],
+    ['long before the end', { layoutRows: ROWS, stderrDuringLayout: [MALLOC, ...NOISE] }]
+  ])(
+    'an allocation failed %s: OOM-shaped, and the engine reads nothing more',
+    async (_, script) => {
+      const { f, tess } = await start(script)
+      expect(() => tess.layout(BIG, fullPageParams(300))).toThrow(
+        expect.objectContaining({ kind: 'oom', name: 'OcrOutOfMemory' })
+      )
+      // Not even the whole page: such an engine can return an empty one as a success.
+      expect(tess.broken).toBe(true)
+      expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
+      expect(() => tess.recognize(BIG, fullPageParams(300))).toThrow(/no longer trusted/)
+      expect(f.calls).not.toContain('recognize')
+    }
+  )
+
+  it('any other line during a layout is not a failed allocation: the layout stands', async () => {
+    const { tess } = await start({
+      layoutRows: ROWS,
+      stderrDuringLayout: ['Estimating resolution as 368']
+    })
+    expect(tess.layout(BIG, fullPageParams(300))).toHaveLength(3)
+  })
+
+  it('a refused image is no layout; recognize then says why, as if it had been asked first', async () => {
+    const { f, tess } = await start({ layoutRows: ROWS, imageRejected: true })
+    expect(tess.layout(BIG, fullPageParams(300))).toBeNull()
+    expect(f.calls).toContain('unlink:/input')
+    expect(f.calls).not.toContain('analyseLayout')
+    expect(tess.broken).toBe(false)
+    expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
+    expect(() => tess.recognize(BIG, fullPageParams(300))).toThrow(
+      expect.objectContaining({ kind: 'params' })
+    )
+    expect(tess.broken).toBe(true)
+  })
+
+  it('an abort and a quit fail layout as they fail recognize', async () => {
+    const aborted = await start({ layoutRows: ROWS, abortIn: 'AnalyseLayout' })
+    expect(() => aborted.tess.layout(BIG, fullPageParams(300))).toThrow(
+      expect.objectContaining({ kind: 'abort' })
+    )
+    const quit = await start({ layoutRows: ROWS, quitIn: 'AnalyseLayout' })
+    expect(() => quit.tess.layout(BIG, fullPageParams(300))).toThrow(
+      expect.objectContaining({ kind: 'exit' })
+    )
+    expect(process.exitCode).toBe(0)
+    for (const { tess } of [aborted, quit]) {
+      expect(tess.broken).toBe(true)
+      expect(() => tess.recognizeLaidOut()).toThrow(/fresh layout/)
+    }
   })
 })
 

@@ -249,12 +249,12 @@ jobs:
           pattern: ocr-xos-*
           path: ${{ runner.temp }}/ocr-xos
 
-      # --min-cases: tier 1 writes 53 records per OS today; records lost the same way on every OS
+      # --min-cases: tier 1 writes 58 records per OS today; records lost the same way on every OS
       # would otherwise compare as identical. Lower it only in the change that removes cases.
       - name: Diff the three OSes' tier-1 outputs
         run: >-
           node scripts/ocr-xos-diff.mjs "$RUNNER_TEMP/ocr-xos" "$RUNNER_TEMP/ocr-xos-diff.json"
-          --expect macos-latest,windows-latest,ubuntu-latest --min-cases 53
+          --expect macos-latest,windows-latest,ubuntu-latest --min-cases 58
 
       - name: Upload the diff report
         if: always()

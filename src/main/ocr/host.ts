@@ -16,7 +16,12 @@ import { writeFileSync } from 'node:fs'
 import { constants, setPriority } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import ocrProcessPath from './process/index?modulePath'
-import { OCR_CONNECT_CHANNEL, type OcrPaths, type ThermalState } from '../../shared/ocr/protocol'
+import {
+  OCR_CONNECT_CHANNEL,
+  type OcrHostLimits,
+  type OcrPaths,
+  type ThermalState
+} from '../../shared/ocr/protocol'
 import {
   ENGINE_CORE,
   ENGINE_DATA,
@@ -26,6 +31,7 @@ import {
 import { getMainWindow } from '../window'
 import { langPacks, registerOcrLangs, setLangValidator } from './lang-host'
 import { validateInChild } from './lang-validate'
+import { powerLimits } from './power-limits'
 import { OCR_VALIDATE_ARG } from './process/validate-arg'
 import {
   OcrSupervisor,
@@ -48,6 +54,7 @@ import { OCR_SELFTEST_CRASH_ARG } from './process/selftest-arg'
 import { runShortcutCheck } from './selftest-shortcut'
 
 let supervisor: OcrSupervisor | null = null
+/** The last `speed-limit-change` value (power-limits.ts decides whether it counts). */
 let speedLimit = 100
 
 /** pdfium.wasm inside the asar (packaged) or node_modules (dev). Main resolves; the child reads. */
@@ -95,7 +102,7 @@ export function ocrEnginePaths(): Omit<OcrPaths, 'pdfiumWasm'> {
   }
 }
 
-function hostLimits(): { onBattery: boolean; thermal: ThermalState; speedLimit: number } {
+function hostLimits(): Omit<OcrHostLimits, 'divisor'> {
   let thermal: ThermalState = 'unknown'
   try {
     // macOS only; 'unknown' elsewhere.
@@ -103,7 +110,11 @@ function hostLimits(): { onBattery: boolean; thermal: ThermalState; speedLimit: 
   } catch {
     thermal = 'unknown'
   }
-  return { onBattery: powerMonitor.isOnBatteryPower(), thermal, speedLimit }
+  return powerLimits(process.platform, {
+    onBattery: powerMonitor.isOnBatteryPower(),
+    thermal,
+    speedLimit
+  })
 }
 
 export function getOcrSupervisor(): OcrSupervisor {

@@ -21,11 +21,35 @@
 //     height) says the page needs more pixels, and only the raster thread can render them. The
 //     coordinator re-renders at `adaptive.dpi` and calls again with `reuse`, which skips the
 //     geometry tests and runs the chosen recipe once (page-plan.ts decides which result wins).
+//
+// Units (1.1.5, unit-plan.ts): a PSM 3 pass (pass 1, its turned re-read, Retry A, the adaptive
+// pass) on a page with at least UNIT_TUNING.minInk ink components, in UNIT_LANGS, is laid out
+// first. When the layout splits, the pipeline YIELDS the units (crops of the OCR copy, read with
+// PSM 6) to its driver and resumes with their hOCR: `recognizePage` reads them in order on its own
+// engine, `recognizePageAsync` hands them to a caller (the recognize thread, which has the
+// coordinator place them on idle threads). Otherwise the pass is one Recognize that reuses the
+// layout. Retry B (PSM 11) and the PSM 6 band reads are never split. The split depends only on
+// the page, so the result does not depend on the driver.
 
 import { calibrate, TESS_CALIBRATION, thresholdsFor } from '../../../shared/ocr/calibration'
 import type { CalibrationTable, GrayImage, RawOcr } from '../../../shared/ocr/engine/types'
-import { TessError, fullPageParams, type TessParams } from '../../../shared/ocr/engine/tess-core'
+import {
+  TessError,
+  fullPageParams,
+  type LayoutBlock,
+  type TessParams
+} from '../../../shared/ocr/engine/tess-core'
 import { hocrToRaw, parseHocr } from '../../../shared/ocr/hocr'
+import {
+  UNIT_TUNING,
+  offsetRaw,
+  planUnits,
+  unitImage,
+  unitLangs,
+  unitParams,
+  type Unit,
+  type UnitRecipe
+} from './unit-plan'
 import { noXHeightScript } from '../../../shared/ocr/map'
 import { normalizeRegion, photoRegion } from '../../../shared/ocr/preprocess/background'
 import { BORDER_PAD, removeBorder } from '../../../shared/ocr/preprocess/border'
@@ -81,6 +105,20 @@ export function describeRecognizeError(e: unknown): { name: string; message: str
 
 export interface RecognizeEngine {
   recognize(img: GrayImage, params: TessParams): { hocr: string }
+  /** AnalyseLayout (tess-core `layout`; null: read whole); without it no pass is ever split. */
+  layout?(img: GrayImage, params: TessParams): LayoutBlock[] | null
+  /** Recognize reusing the layout of the call just before (tess-core `recognizeLaidOut`). */
+  recognizeLaidOut?(): { hocr: string }
+}
+
+/**
+ * One split pass, handed to the driver: read each unit of `source` (its pixels: `unitImage`) with
+ * `recipe`, in order.
+ */
+export interface UnitStep {
+  source: Gray
+  units: Unit[]
+  recipe: UnitRecipe
 }
 
 /** A full-page recognition recipe: the parameters beyond DPI. */
@@ -103,6 +141,8 @@ export interface PassSummary {
   words: number
   /** Σ(conf × chars) over words with a confidence (§3.4.5's keep-the-better rule). */
   score: number
+  /** The pass was split into this many units (absent: one Recognize). */
+  units?: number
 }
 
 /** The OCR copy's geometry: quarter turns clockwise, then a deskew by −`skewDeg`. */
@@ -127,7 +167,13 @@ export interface ReuseHint {
 }
 
 export interface RecognitionRecord {
+  /** `pass1`, ..., a unit `pass1#u3`. */
   id: string
+  /**
+   * Absent: a Recognize of this input. 'layout': an AnalyseLayout of it, whose "hOCR" is the
+   * blocks as JSON. 'laid-out': a Recognize reusing the layout recorded just before it.
+   */
+  kind?: 'layout' | 'laid-out'
   params: TessParams
   width: number
   height: number
@@ -260,7 +306,8 @@ export function passScore(raw: RawOcr): number {
 
 const wordCount = (raw: RawOcr): number => raw.lines.reduce((n, l) => n + l.words.length, 0)
 
-function charCount(raw: RawOcr): number {
+/** The OCR's non-space characters. */
+export function charCount(raw: RawOcr): number {
   let n = 0
   for (const l of raw.lines) for (const w of l.words) n += [...w.text.trim()].length
   return n
@@ -378,6 +425,13 @@ export interface RecognizePageOptions {
   calibration?: CalibrationTable
   /** Ask for the adaptive pass at all (default true; never on a `reuse` call). */
   adaptive?: boolean
+  /** The request's languages: only pages in UNIT_LANGS are split (absent: never). */
+  langs?: readonly string[]
+  /**
+   * Never lay out or split a pass: a page's retry after a recognize failure
+   * (coordinator.ts), and the other side of the A/B tests.
+   */
+  noUnits?: boolean
   /**
    * The page's edit rotation (§3.4.5 priors): pass 1 reads the copy turned this way first when it
    * lies on the 90° test's axis (it then picks 180 over 0, or 270 over 90); the band tests still
@@ -386,29 +440,150 @@ export interface RecognizePageOptions {
   prior?: Orientation
 }
 
-/** Recognise one page raster (see the header). */
+type Steps<T> = Generator<UnitStep, T, string[]>
+
+/** Read a step's units in order on `engine` (the synchronous driver). */
+function unitsInOrder(engine: RecognizeEngine, step: UnitStep): string[] {
+  const params = unitParams(step.recipe)
+  return step.units.map((u) => engine.recognize(unitImage(step.source, u), params).hocr)
+}
+
+/** Recognise one page raster (see the header); a split pass's units run in order on `engine`. */
 export function recognizePage(
   engine: RecognizeEngine,
   img: GrayImage,
   dpi: number,
   opts: RecognizePageOptions = {}
 ): RecognizeOutcome {
+  const g = pageSteps(engine, img, dpi, opts)
+  for (let r = g.next(); ; ) {
+    if (r.done) return r.value
+    r = g.next(unitsInOrder(engine, r.value))
+  }
+}
+
+/**
+ * The same, with each split pass's units handed to `units` (the recognize thread: other threads),
+ * which resolves with their hOCR in order. Nothing else may run on `engine` meanwhile except
+ * these units themselves.
+ */
+export async function recognizePageAsync(
+  engine: RecognizeEngine,
+  img: GrayImage,
+  dpi: number,
+  opts: RecognizePageOptions & { units?: (step: UnitStep) => Promise<string[]> } = {}
+): Promise<RecognizeOutcome> {
+  const g = pageSteps(engine, img, dpi, opts)
+  for (let r = g.next(); ; ) {
+    if (r.done) return r.value
+    const step = r.value
+    const hocr = opts.units ? await opts.units(step) : unitsInOrder(engine, step)
+    if (hocr.length !== step.units.length) throw new Error('unit results do not match the units')
+    r = g.next(hocr)
+  }
+}
+
+function* pageSteps(
+  engine: RecognizeEngine,
+  img: GrayImage,
+  dpi: number,
+  opts: RecognizePageOptions = {}
+): Steps<RecognizeOutcome> {
   const now = opts.now ?? (() => performance.now())
   const table = opts.calibration ?? TESS_CALIBRATION
   const hocrs: string[] = []
   const records: RecognitionRecord[] = []
   const passes: PassSummary[] = []
 
-  const run = (id: string, image: Gray, params: TessParams): { raw: RawOcr; score: number } => {
-    const t0 = now()
-    const { hocr } = engine.recognize(image, params)
+  let pageInk = 0
+  const recordAs = (
+    id: string,
+    image: Gray,
+    params: TessParams,
+    hocr: string,
+    kind?: RecognitionRecord['kind']
+  ): void => {
     if (opts.returnHocr) {
       hocrs.push(hocr)
-      records.push({ id, params, width: image.width, height: image.height, fnv: fnv1a(image.data) })
+      records.push({
+        id,
+        ...(kind ? { kind } : {}),
+        params,
+        width: image.width,
+        height: image.height,
+        fnv: fnv1a(image.data)
+      })
     }
-    const raw = hocrToRaw(parseHocr(hocr))
+  }
+  const recogOne = (id: string, image: Gray, params: TessParams): RawOcr => {
+    const { hocr } = engine.recognize(image, params)
+    recordAs(id, image, params, hocr)
+    return hocrToRaw(parseHocr(hocr))
+  }
+  const splittable = (params: TessParams): boolean =>
+    params.tessedit_pageseg_mode === 3 &&
+    !!engine.layout &&
+    !!engine.recognizeLaidOut &&
+    pageInk >= UNIT_TUNING.minInk &&
+    opts.noUnits !== true &&
+    unitLangs(opts.langs)
+  // A dense PSM 3 pass: lay it out; split along that layout (the driver reads the units), or one
+  // Recognize reusing it (the same hOCR as a plain Recognize: layout.ocr.test.ts and the replay).
+  function* recogPass(
+    id: string,
+    image: Gray,
+    params: TessParams
+  ): Steps<{ raw: RawOcr; units?: number }> {
+    if (!splittable(params)) return { raw: recogOne(id, image, params) }
+    const blocks = engine.layout!(image, params)
+    recordAs(id, image, params, JSON.stringify(blocks), 'layout')
+    if (blocks === null) return { raw: recogOne(id, image, params) }
+    const plan = planUnits(blocks, image)
+    if (!plan) {
+      // No await between the layout and this call: nothing else can have used the engine.
+      const { hocr } = engine.recognizeLaidOut!()
+      recordAs(id, image, params, hocr, 'laid-out')
+      return { raw: hocrToRaw(parseHocr(hocr)) }
+    }
+    const recipe: UnitRecipe = {
+      thresholding: params.thresholding_method === 2 ? 2 : 0,
+      dpi: params.user_defined_dpi
+    }
+    const got = yield { source: image, units: plan, recipe }
+    const lines: RawOcr['lines'] = []
+    plan.forEach((u, i) => {
+      if (opts.returnHocr) recordAs(`${id}#u${i}`, unitImage(image, u), unitParams(recipe), got[i])
+      lines.push(...offsetRaw(hocrToRaw(parseHocr(got[i])), u.box.x0, u.box.y0))
+    })
+    // hocrToRaw's page mean: the mean word confidence over the words that have one.
+    let cs = 0
+    let cn = 0
+    for (const l of lines)
+      for (const w of l.words)
+        if (w.conf !== null) {
+          cs += w.conf
+          cn++
+        }
+    return {
+      raw: { lines, meanConf: cn > 0 ? cs / cn : null, confSource: cn > 0 ? 'word' : 'none' },
+      units: plan.length
+    }
+  }
+  function* run(
+    id: string,
+    image: Gray,
+    params: TessParams
+  ): Steps<{ raw: RawOcr; score: number }> {
+    const t0 = now()
+    const { raw, units } = yield* recogPass(id, image, params)
     const score = passScore(raw)
-    passes.push({ id, ms: Math.round(now() - t0), words: wordCount(raw), score })
+    passes.push({
+      id,
+      ms: Math.round(now() - t0),
+      words: wordCount(raw),
+      score,
+      ...(units ? { units } : {})
+    })
     return { raw, score }
   }
 
@@ -421,6 +596,7 @@ export function recognizePage(
   base = border.image
   const ds = despeckle(base, dpi)
   base = ds.image
+  pageInk = ds.ink
 
   // 2. Geometry (§3.4.5).
   let plan: GeometryPlan
@@ -456,7 +632,7 @@ export function recognizePage(
   const recipe0: PassRecipe = opts.reuse?.recipe ?? { psm: 3, thresholding: 0 }
   let full = 0
   type Best = { raw: RawOcr; score: number; id: string; recipe: PassRecipe }
-  const first = run(opts.reuse ? 'adaptive' : 'pass1', copy.image, paramsFor(dpi, recipe0))
+  const first = yield* run(opts.reuse ? 'adaptive' : 'pass1', copy.image, paramsFor(dpi, recipe0))
   full++
   let best: Best = { ...first, id: opts.reuse ? 'adaptive' : 'pass1', recipe: recipe0 }
 
@@ -472,17 +648,21 @@ export function recognizePage(
   ) {
     orientationChecked = true
     const bandParams = { ...fullPageParams(dpi), tessedit_pageseg_mode: 6 }
-    const readBoth = (img: Gray, id: string): { asIs: BandReading; flipped: BandReading } => {
+    const readBoth = function* (
+      img: Gray,
+      id: string
+    ): Steps<{ asIs: BandReading; flipped: BandReading }> {
       const bandH = Math.max(1, Math.floor((img.height * BAND_NUM) / BAND_DEN))
       const y0 = textBand(img, bandH)
       const band = cropRows(img, y0, y0 + bandH)
-      return {
-        asIs: bandReading(run(id, band, bandParams).raw),
-        flipped: bandReading(run(`${id}-flipped`, rotateQuarterCW(band, 2).image, bandParams).raw)
-      }
+      const asIs = bandReading((yield* run(id, band, bandParams)).raw)
+      const flipped = bandReading(
+        (yield* run(`${id}-flipped`, rotateQuarterCW(band, 2).image, bandParams)).raw
+      )
+      return { asIs, flipped }
     }
     const turn = (by: number): QuarterTurns => ((plan.quarterTurns + by) % 4) as QuarterTurns
-    bandStats = readBoth(copy.image, 'band')
+    bandStats = yield* readBoth(copy.image, 'band')
     let target: { turns: QuarterTurns; id: string } | null = null
     if (shouldFlip(bandStats.asIs, bandStats.flipped))
       target = { turns: turn(2), id: 'pass1-flipped' }
@@ -491,7 +671,7 @@ export function recognizePage(
       // [measured, PR6 review: receipt90 (narrow, short lines) read as vertical=false in 3 fonts].
       // Turned a quarter clockwise, the band as is is turn(1) and flipped turn(3).
       const qPlan = { quarterTurns: turn(1), skewDeg: skewFor(turn(1)) }
-      quarterStats = readBoth(orientedCopy(base, qPlan).image, 'band-quarter')
+      quarterStats = yield* readBoth(orientedCopy(base, qPlan).image, 'band-quarter')
       const refConf = Math.max(bandStats.asIs.meanConf, bandStats.flipped.meanConf)
       const cw = quarterWins(refConf, quarterStats.asIs)
       const ccw = quarterWins(refConf, quarterStats.flipped)
@@ -504,7 +684,7 @@ export function recognizePage(
       // page (a fold-over mailer's upside-down address block in the middle of upright text).
       const tPlan = { quarterTurns: target.turns, skewDeg: skewFor(target.turns) }
       const tCopy = orientedCopy(base, tPlan)
-      const again = run(target.id, tCopy.image, paramsFor(dpi, recipe0))
+      const again = yield* run(target.id, tCopy.image, paramsFor(dpi, recipe0))
       full++
       if (again.score > best.score) {
         flipped = true
@@ -521,13 +701,13 @@ export function recognizePage(
     const cal = calibratedMean(best.raw, table)
     if (full < MAX_PASSES && cal !== null && cal < retryAt) {
       const recipe: PassRecipe = { psm: best.recipe.psm, thresholding: 2 }
-      const r = run('sauvola', copy.image, paramsFor(dpi, recipe))
+      const r = yield* run('sauvola', copy.image, paramsFor(dpi, recipe))
       full++
       if (r.score > best.score) best = { ...r, id: 'sauvola', recipe }
     }
     if (full < MAX_PASSES && charCount(best.raw) < SPARSE_RATIO * ds.ink) {
       const recipe: PassRecipe = { psm: 11, thresholding: best.recipe.thresholding }
-      const r = run('sparse', copy.image, paramsFor(dpi, recipe))
+      const r = yield* run('sparse', copy.image, paramsFor(dpi, recipe))
       full++
       if (r.score > best.score) best = { ...r, id: 'sparse', recipe }
     }

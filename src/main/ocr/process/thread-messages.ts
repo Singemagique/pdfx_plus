@@ -13,6 +13,7 @@ import type { Orientation } from '../../../shared/ocr/preprocess/orientation'
 import type { PageReason, UserLangRecord } from '../../../shared/ocr/protocol'
 import type { TriagePage } from '../../../shared/ocr/triage'
 import type { RecognizeOutcome, ReuseHint } from './recognize-core'
+import type { UnitRecipe, UnitSpan } from './unit-plan'
 
 export interface RasterLimits {
   /** The PDFium WASM memory cap (the module declares 32,768 pages = 2 GiB; PR0). */
@@ -131,6 +132,8 @@ export type ToRecognize =
       reuse?: ReuseHint
       /** Ask for the adaptive pass (default true). */
       adaptive?: boolean
+      /** Never split a pass: a page's retry after a failure, and the A/B tests. */
+      noUnits?: boolean
       /**
        * The page's edit rotation (§3.4.5 priors: tried first). Absent = 0: the 90° test decides.
        */
@@ -148,6 +151,26 @@ export type ToRecognize =
        */
       returnHocr?: boolean
     }
+  /**
+   * Read one unit of a split pass (unit-plan.ts): `data` is the batch's shared buffer (from the
+   * page's `units` message), the unit's pixels at `offset`. Sent to an idle thread (a helper), or
+   * to the page's own thread while its page waits (only that page's units). Answered by one
+   * `unit-result` or `unit-error`.
+   */
+  | {
+      type: 'unit'
+      taskId: number
+      batch: number
+      index: number
+      data: SharedArrayBuffer
+      offset: number
+      width: number
+      height: number
+      langs: string[]
+      recipe: UnitRecipe
+    }
+  /** Every unit of the page's batch, in order: the page resumes. */
+  | { type: 'units-done'; taskId: number; batch: number; hocr: string[] }
 
 export type FromRecognize =
   | { type: 'ready'; tripwire: number; selfCheckFailed: string[] }
@@ -162,3 +185,37 @@ export type FromRecognize =
       tripwire: number
     }
   | { type: 'error'; taskId: number; name: string; message: string; tripwire: number }
+  /**
+   * The page `taskId` split a pass: its units' pixels, packed one after another in `data`, for
+   * the coordinator to place on threads. The page waits for `units-done`; it is still the
+   * thread's task (only `result` and `error` end it).
+   */
+  | {
+      type: 'units'
+      taskId: number
+      /** Per page, from 1: a page can split several passes, one batch at a time. */
+      batch: number
+      data: SharedArrayBuffer
+      units: UnitSpan[]
+      recipe: UnitRecipe
+      tripwire: number
+    }
+  | {
+      type: 'unit-result'
+      taskId: number
+      batch: number
+      index: number
+      hocr: string
+      stderrLines: number
+      tripwire: number
+    }
+  /** A unit failed (the thread's engine may be broken: the coordinator retires a helper). */
+  | {
+      type: 'unit-error'
+      taskId: number
+      batch: number
+      index: number
+      name: string
+      message: string
+      tripwire: number
+    }

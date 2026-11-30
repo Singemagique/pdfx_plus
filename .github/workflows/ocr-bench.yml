@@ -9,8 +9,14 @@ name: OCR bench
 #   determinism check (the committed table must refit byte for byte) and a refit report over the
 #   sweep's seeds.
 # - timing: the §3.9.4 time rows' pages end to end at n = 1 and n = 2 on all three runners,
-#   blocking on Windows only: letter10pt median ≤ 6 s at both n, and a Letter page filled with
-#   6 pt text (smallprint6pt-letter) median ≤ 16 s at n = 1; smallprint6pt itself is reported.
+#   through the real coordinator with the runner's own thread count (so a dense page's units run
+#   on the helpers the app would give it), blocking on Windows only: letter10pt median ≤ 6 s at
+#   both n, and a Letter page filled with 6 pt text (smallprint6pt-letter) median ≤ 16 s at n = 1;
+#   smallprint6pt and smallprint6pt-letter read whole (`:no-units`) are reported.
+# - units: the 1.1.5 units A/B (dense pages split vs read whole, seeds 1–5 × Helvetica/Times;
+#   reported), and the memory of one dense page read by the page's thread and its helpers, against
+#   the same page read whole: each in a fresh process, at n = 4 (the runner has 4 vCPUs, where the
+#   app itself would run 2). The memory is reported; that helpers really ran is asserted.
 #
 # Not here yet (§3.9.3 tier 2): the olmOCR-bench and DocLayNet subsets, and the real corpus's
 # Find-recall gate, which waits for bench/ocr-real/ to be committed.
@@ -141,6 +147,54 @@ jobs:
           path: ${{ runner.temp }}/ocr-bench/*.json
           if-no-files-found: error
 
+  units:
+    name: Units A/B and memory
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ocr')
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: yarn
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile --ignore-scripts
+
+      # Before the A/B, and one process per mode: RSS never shrinks back.
+      - name: Units memory (one dense page, n = 4, split then whole)
+        shell: bash
+        env:
+          PDFX_OCR_BENCH: units-memory
+          PDFX_OCR_BENCH_OUT: ${{ runner.temp }}/ocr-bench
+          PDFX_OCR_BENCH_CPUS: '6'
+        run: |
+          status=0
+          for mode in units whole; do
+            PDFX_OCR_BENCH_MEM_MODE=$mode \
+              yarn vitest run --project ocr src/main/ocr/process/bench.ocr.test.ts || status=1
+          done
+          exit $status
+
+      - name: Units A/B (dense pages, split vs whole)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          PDFX_OCR_BENCH: ab
+          PDFX_OCR_BENCH_OUT: ${{ runner.temp }}/ocr-bench
+          PDFX_OCR_BENCH_AB_SEEDS: '1,2,3,4,5'
+        run: yarn vitest run --project ocr src/main/ocr/process/bench.ocr.test.ts
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocr-bench-units
+          path: ${{ runner.temp }}/ocr-bench/*.json
+          if-no-files-found: error
+
   scale:
     name: Scale (1,000 pages, 1.5 GiB source)
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ocr')
@@ -177,7 +231,7 @@ jobs:
 
   summary:
     name: Summary
-    needs: [sweep, timing, scale]
+    needs: [sweep, timing, units, scale]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ocr')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

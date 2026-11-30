@@ -2,7 +2,10 @@
 // node_modules: the same bytes electron-builder copies to resources/ocr, checked against the
 // manifest) inside the REAL recognize thread, bundled the way
 // `?modulePath` bundles it, so tier-1 tests run the production loader, glue, data checks, pass plan
-// and hOCR parse with the thread's own network tripwire installed.
+// and hOCR parse with the thread's own network tripwire installed. A page that splits a pass into
+// units (unit-plan.ts) gets them read back on its OWN thread, in order, through the real
+// `units` / `unit` / `units-done` messages (the coordinator places them on idle threads instead;
+// the result is the same either way: the plan depends only on the page).
 
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
@@ -42,7 +45,7 @@ export interface RecognizeReply {
 /** The recognize message's optional fields a test sets (thread-messages.ts). */
 export type RecognizeExtra = Pick<
   Extract<ToRecognize, { type: 'recognize' }>,
-  'reuse' | 'adaptive' | 'rawPass1' | 'editRotation' | 'calibration'
+  'reuse' | 'adaptive' | 'rawPass1' | 'editRotation' | 'calibration' | 'noUnits'
 >
 
 export interface EngineThread {
@@ -95,22 +98,78 @@ export async function startEngineThread(engine?: LoadedEngine): Promise<EngineTh
   worker.stderr.on('data', (d: Buffer) => (stdioBytes += d.length))
   let tripwire = 0
   let seq = 0
-  const waiting = new Map<number, { resolve(r: RecognizeReply): void; reject(e: Error): void }>()
+  const waiting = new Map<
+    number,
+    { resolve(r: RecognizeReply): void; reject(e: Error): void; langs: string[]; unitLines: number }
+  >()
+  /** The batch the thread's waiting page is having read back, one unit at a time. */
+  let batch: { msg: Extract<FromRecognize, { type: 'units' }>; hocr: string[] } | null = null
+  const nextUnit = (): void => {
+    const b = batch!
+    const i = b.hocr.length
+    const { taskId, batch: n, units, data, recipe } = b.msg
+    if (i === units.length) {
+      batch = null
+      worker.postMessage({
+        type: 'units-done',
+        taskId,
+        batch: n,
+        hocr: b.hocr
+      } satisfies ToRecognize)
+      return
+    }
+    worker.postMessage({
+      type: 'unit',
+      taskId,
+      batch: n,
+      index: i,
+      data,
+      ...units[i],
+      langs: waiting.get(taskId)?.langs ?? [],
+      recipe
+    } satisfies ToRecognize)
+  }
   let ready!: () => void
   let failed: Error | null = null
   const readyP = new Promise<void>((r) => (ready = r))
   worker.on('message', (m: FromRecognize) => {
     tripwire = m.tripwire
-    if (m.type === 'ready') ready()
-    else if (m.type === 'result')
-      waiting.get(m.taskId)?.resolve({
+    if (m.type === 'ready') {
+      ready()
+      return
+    }
+    const w = waiting.get(m.taskId)
+    if (m.type === 'units') {
+      batch = { msg: m, hocr: [] }
+      nextUnit()
+      return
+    }
+    if (m.type === 'unit-result') {
+      if (w) w.unitLines += m.stderrLines
+      batch?.hocr.push(m.hocr)
+      nextUnit()
+      return
+    }
+    if (m.type === 'result')
+      w?.resolve({
         outcome: m.result,
         heap: m.heap,
-        stderrLines: m.stderrLines,
+        stderrLines: m.stderrLines + (w?.unitLines ?? 0),
         tripwire: m.tripwire
       })
-    else waiting.get(m.taskId)?.reject(new Error(`${m.name}: ${m.message}`))
-    if (m.type !== 'ready') waiting.delete(m.taskId)
+    else {
+      w?.reject(new Error(`${m.name}: ${m.message}`))
+      // A refused unit (never expected on the page's own thread): end the page's wait too.
+      if (m.type === 'unit-error')
+        worker.postMessage({
+          type: 'units-done',
+          taskId: m.taskId,
+          batch: m.batch,
+          hocr: []
+        } satisfies ToRecognize)
+    }
+    batch = null
+    waiting.delete(m.taskId)
   })
   worker.on('error', (e) => {
     failed = e
@@ -136,7 +195,7 @@ export async function startEngineThread(engine?: LoadedEngine): Promise<EngineTh
       const copy = new Uint8Array(img.width * img.height)
       copy.set(img.data.subarray(0, copy.length))
       return new Promise<RecognizeReply>((resolve, reject) => {
-        waiting.set(taskId, { resolve, reject })
+        waiting.set(taskId, { resolve, reject, langs, unitLines: 0 })
         const msg: ToRecognize = {
           type: 'recognize',
           taskId,
