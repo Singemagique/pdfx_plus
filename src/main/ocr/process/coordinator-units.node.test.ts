@@ -3,7 +3,8 @@
 // n − 1, n − 2 for a big page), a helper that dies or hangs gives its unit back, a unit that keeps
 // failing is a failure of the page, whose retry is read whole (never split), cancel lets a helper
 // finish and discards its answer, a thread reading a unit is never shed or handed a page, and units
-// count towards the recycle. A page triage refuses never has its units read, and the user's own
+// count towards the recycle. A helper that cannot start ends neither its page nor OCR, and one that
+// hangs does not use up its page's time: its unit is read a second time. A page triage refuses never has its units read, and the user's own
 // language files come and go while other pages' units are being read.
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -32,6 +33,7 @@ import type { FromRaster, FromRecognize } from './thread-messages'
 import { UNIT_LANGS } from './unit-plan'
 
 const PAGE = { userUnit: 1, width: 612, height: 792 }
+const FAKE = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] as const
 
 let live: Coordinator[] = []
 afterEach(() => {
@@ -610,6 +612,246 @@ describe('units: failures', () => {
     vi.advanceTimersByTime(30_000) // 70 s after the first unit, 30 s into the second
     await settle(40)
     expect(helper.terminated).toBe(false)
+  })
+
+  it.each([
+    ['an error', new Error('Cannot find module'), 4],
+    [
+      'out of memory',
+      Object.assign(new Error('Worker terminated due to reaching memory limit'), {
+        code: 'ERR_WORKER_OUT_OF_MEMORY'
+      }),
+      1
+    ]
+  ])(
+    'helpers that die before they start (%s): the page’s own thread reads every unit, OCR stays on',
+    async (_, err, n) => {
+      const { h, c, port } = await start({
+        threads: 4,
+        recognize: splitting(8),
+        holdRecognizeReady: true
+      })
+      await open(port, 'a')
+      // Two pages in turn: what the first one's helpers did is not held against the second.
+      for (const index of [0, 1]) {
+        recognize(port, `j${index}`, 'a', [index])
+        await settle(40)
+        h.recognizers[0].releaseReady()
+        for (let round = 0; round < 10; round++) {
+          await settle(60)
+          for (const r of h.recognizers.slice(1)) if (!r.terminated) r.crash(err)
+        }
+      }
+      expect(results(port).map((r) => r.page.status)).toEqual(['ok', 'ok'])
+      expect(runs(h)).toEqual([false, false]) // split, and never read again
+      // Each page: the three helpers started together, and none after the first death.
+      expect(h.recognizers).toHaveLength(n === 1 ? 4 : 7)
+      expect(h.parent.of('fatal')).toEqual([])
+      expect(c.snapshot().concurrency).toBe(n)
+    }
+  )
+
+  it('a helper that never started does not charge its unit: one failure later, it is not yet two', async () => {
+    const held: Held[] = []
+    let crashed = false
+    const { h, port } = await start({
+      threads: 3,
+      recognize: splitting(4),
+      holdRecognizeReady: true,
+      unit: (msg, thread) => {
+        if (msg.index === 0) {
+          held.push({ msg, thread })
+          return 'hang' // the page's own thread stays on its first unit
+        }
+        if (msg.index !== 1 || crashed) return unitRead(msg, thread)
+        crashed = true
+        return 'crash'
+      }
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0])
+    await settle(80)
+    const own = h.recognizers[0]
+    own.releaseReady()
+    await settle(80)
+    h.recognizers[1].crash() // it was to read unit 1
+    await settle(80)
+    h.recognizers[2].releaseReady() // after its own unit it reads unit 1, and dies
+    await settle(150)
+    expect(crashed).toBe(true)
+    own.reply(unitRead(held[0].msg, own))
+    await settle(150)
+    expect(own.unitsDone.map((d) => d.hocr)).toEqual([['u0', 'u1', 'u2', 'u3']])
+    expect(runs(h)).toEqual([false])
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+  })
+
+  it('helpers that hang as they start: the same, when their watchdogs fire', async () => {
+    vi.useFakeTimers({ toFake: [...FAKE] })
+    const { h, port } = await start({
+      threads: 4,
+      recognize: splitting(8),
+      holdRecognizeReady: true
+    })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0], 300)
+    await settle(80)
+    h.recognizers[0].releaseReady()
+    await settle(150)
+    expect(h.recognizers).toHaveLength(4)
+    expect(results(port)).toHaveLength(0)
+    vi.advanceTimersByTime(recognizeWatchdogMs(100) + 1)
+    await settle(150)
+    expect(h.recognizers.map((r) => r.terminated)).toEqual([false, true, true, true])
+    expect(h.parent.of('fatal')).toEqual([])
+    expect(runs(h)).toEqual([false])
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+  })
+
+  it('a thread that cannot start for a page still counts towards giving up', async () => {
+    const { h, port } = await start({ threads: 1, holdRecognizeReady: true })
+    await open(port, 'a')
+    recognize(port, 'j', 'a', [0, 1])
+    for (let round = 0; round < 10; round++) {
+      await settle(60)
+      for (const r of h.recognizers) if (!r.terminated) r.crash()
+    }
+    expect(h.recognizers).toHaveLength(3)
+    expect(h.parent.of('fatal')).toHaveLength(1)
+  })
+
+  /**
+   * A Letter page at 200 DPI (its watchdog and a unit's are both 60 s) in `k` units: the page's own
+   * thread starts with unit 0, the helpers with units 1 up. Reads `hold` picks are kept in `held`.
+   */
+  const at200 = async (
+    threads: number,
+    k: number,
+    hold: (index: number, read: number) => boolean
+  ) => {
+    vi.useFakeTimers({ toFake: [...FAKE] })
+    expect(recognizeWatchdogMs(1700 * 2200)).toBe(recognizeWatchdogMs(100))
+    const held: Held[] = []
+    const reads = new Array<number>(k).fill(0)
+    const s = await start({
+      threads,
+      recognize: splitting(k),
+      unit: (msg, thread) => {
+        if (!hold(msg.index, ++reads[msg.index])) return unitRead(msg, thread)
+        held.push({ msg, thread })
+        return 'hang'
+      }
+    })
+    await open(s.port, 'a')
+    recognize(s.port, 'j', 'a', [0], 200)
+    await settle(150)
+    const done = (): string[][] => s.h.recognizers[0].unitsDone.map((d) => d.hocr)
+    const answer = async (x: Held): Promise<void> => {
+      x.thread.reply(unitRead(x.msg, x.thread))
+      await settle(150)
+    }
+    const advance = async (ms: number): Promise<void> => {
+      vi.advanceTimersByTime(ms)
+      await settle(150)
+    }
+    return { ...s, held, reads, done, answer, advance }
+  }
+
+  it('a hung helper does not use up its page’s time: the page’s thread reads its unit too', async () => {
+    const { h, port, reads, done, advance } = await at200(2, 4, (i, read) => i === 1 && read === 1)
+    await advance(29_000)
+    expect(reads).toEqual([1, 1, 1, 1])
+    await advance(2_000) // half the page's 60 s have passed
+    expect(reads).toEqual([1, 2, 1, 1])
+    expect(h.recognizers[0].units.map((u) => u.index)).toEqual([0, 2, 3, 1])
+    expect(done()).toEqual([['u0', 'u1', 'u2', 'u3']])
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+    // The hung helper is still retired by its own watchdog.
+    expect(h.recognizers[1].terminated).toBe(false)
+    await advance(30_000)
+    expect(h.recognizers[1].terminated).toBe(true)
+    expect(runs(h)).toEqual([false])
+  })
+
+  it.each([0, 1])(
+    'an idle thread, not the page’s own, reads a late unit, once; either answer (%i) will do',
+    async (first) => {
+      const { h, port, held, reads, done, answer, advance } = await at200(3, 6, (i) => i === 1)
+      await advance(31_000)
+      expect(reads).toEqual([1, 2, 1, 1, 1, 1])
+      expect(held.map((x) => h.recognizers.indexOf(x.thread))).toEqual([1, 2])
+      await advance(20_000)
+      expect(reads[1]).toBe(2)
+      await answer(held[first])
+      expect(done()).toEqual([['u0', 'u1', 'u2', 'u3', 'u4', 'u5']])
+      expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+    }
+  )
+
+  it('a late unit answered while the page’s thread reads it: the page resumes once, after both', async () => {
+    const { c, port, held, done, answer, advance } = await at200(2, 4, (i) => i === 1)
+    await advance(31_000)
+    const [helper, own] = held
+    await answer(helper)
+    expect(done()).toEqual([]) // its thread is still reading
+    expect(results(port)).toHaveLength(0)
+    expect(c.snapshot()).toMatchObject({ unitsRunning: 1, helpers: 0 })
+    // The first answer counts.
+    own.thread.reply({ ...unitRead(own.msg, own.thread), hocr: 'second' } as FromRecognize)
+    await settle(150)
+    expect(done()).toEqual([['u0', 'u1', 'u2', 'u3']])
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+    expect(c.snapshot()).toMatchObject({ unitsRunning: 0, helpers: 0 })
+  })
+
+  it('a late helper that dies during the second read: that answer takes the unit off the queue', async () => {
+    const { h, port, held, reads, done, answer, advance } = await at200(
+      3,
+      5,
+      (i) => i === 1 || i === 2
+    )
+    await advance(31_000) // both helpers are late: the page's own thread reads unit 1
+    expect(reads).toEqual([1, 2, 1, 1, 1])
+    held[0].thread.crash()
+    await settle(150)
+    expect(reads).toEqual([1, 2, 1, 1, 1]) // queued again, but one unit starts no thread
+    await answer(held[2])
+    expect(reads).toEqual([1, 2, 2, 1, 1]) // then unit 2, not unit 1 a third time
+    await answer(held[3])
+    expect(done()).toEqual([['u0', 'u1', 'u2', 'u3', 'u4']])
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+    expect(runs(h)).toEqual([false])
+  })
+
+  it('a late helper that dies after the second read: its unit is not read again', async () => {
+    const { h, port, held, reads, done, answer, advance } = await at200(
+      4,
+      5,
+      (i, read) => i === 2 || (i === 1 && read === 1)
+    )
+    await advance(31_000) // the idle thread reads unit 1, then unit 2, which is held again
+    expect(reads).toEqual([1, 2, 2, 1, 1])
+    held[0].thread.crash()
+    await settle(150)
+    expect(reads).toEqual([1, 2, 2, 1, 1])
+    await answer(held[2])
+    expect(done()).toEqual([['u0', 'u1', 'u2', 'u3', 'u4']])
+    expect(results(port).map((r) => r.page.status)).toEqual(['ok'])
+    expect(runs(h)).toEqual([false])
+  })
+
+  it('a unit is late after half of what its page has left; a helper’s next unit starts afresh', async () => {
+    const { h, held, reads, answer, advance } = await at200(2, 5, (i) => i < 3)
+    expect(held.map((x) => x.msg.index)).toEqual([0, 1])
+    await advance(20_000)
+    await answer(held[1]) // the helper goes on to unit 2, with 40 s left for the page
+    await answer(held[0]) // the page's own thread reads units 3 and 4
+    expect(reads).toEqual([1, 1, 1, 1, 1])
+    await advance(19_000)
+    expect(reads).toEqual([1, 1, 1, 1, 1])
+    await advance(2_000)
+    expect(reads).toEqual([1, 1, 2, 1, 1])
+    expect(h.recognizers[1].terminated).toBe(false)
   })
 
   it('a malformed `units` message fails the page like a thread error (bounds, recipe, cap)', async () => {
