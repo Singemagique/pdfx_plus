@@ -37,7 +37,7 @@ export interface PipelineSpec {
   langs: string[]
   /** The page's edit rotation (the request's), when it has one. */
   editRotation?: 0 | 90 | 180 | 270
-  /** Read on the 1.1.4 path, never split (the units A/B's other side). */
+  /** Read whole, never split (the units A/B's other side). */
   noUnits?: boolean
 }
 

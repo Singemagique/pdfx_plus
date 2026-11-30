@@ -6,8 +6,8 @@
 //   Leptonica's PNM reader only (no format sniffing; this core links no other image codec), and
 //   returns whether an 8-bit image is now set. tesseract.js-core 7.0.0's fork had a
 //   SetImageFile(exif, angle) with EXIF/angle rotation; the loader only ever passes (1, 0), so
-//   anything else is refused. The loader turns `false` into TessError('params'), so a refused image
-//   is never mistaken for Recognize's out-of-memory return code.
+//   anything else is refused. `false` becomes TessError('params'), or 'oom' when Leptonica printed
+//   a failed allocation, so a bad image is never mistaken for Recognize's out-of-memory return code.
 // - Init(datapath, language, oem) with a plain int OEM (the IDL has no enum).
 // - GetHOCRText(page) returns a buffer this object owns until the next call (Tesseract's own
 //   result is new[]-allocated and the binder would never free it: one leaked hOCR string per page).

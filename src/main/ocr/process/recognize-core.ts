@@ -428,7 +428,7 @@ export interface RecognizePageOptions {
   /** The request's languages: only pages in UNIT_LANGS are split (absent: never). */
   langs?: readonly string[]
   /**
-   * Never lay out or split a pass (the 1.1.4 path): a page's retry after a recognize failure
+   * Never lay out or split a pass: a page's retry after a recognize failure
    * (coordinator.ts), and the other side of the A/B tests.
    */
   noUnits?: boolean

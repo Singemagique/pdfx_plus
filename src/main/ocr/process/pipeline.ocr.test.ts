@@ -66,7 +66,7 @@ interface Spec extends PipelineSpec {
   units?: number
   cer0?: boolean
   /**
-   * The 1.1.4 path of another spec's page (`noUnits`): recorded by `yarn ocr:record` only, for the
+   * Another spec's page read whole (`noUnits`): recorded by `yarn ocr:record` only, for the
    * tier-0 A/B gates (pipeline-replay.node.test.ts), never run live in tier 1 (it would double the
    * dense pages' time; every other preset already runs that path).
    */
@@ -120,7 +120,7 @@ export const PIPELINE_SPECS: Spec[] = [
   spec('smallprint6pt-blur', 'reported', { adaptive: 'skip' }),
   spec('smallprint6pt-fax', 'reported', { adaptive: 'run' }),
   spec('margin-label', 'reported'),
-  // 1.1.5: dense pages, their passes split into units (unit-plan.ts), each with the 1.1.4 read of
+  // 1.1.5: dense pages, their passes split into units (unit-plan.ts), each with the whole read of
   // the same page recorded beside it for the tier-0 A/B.
   spec('smallprint6pt-letter', 'g98', { orientation: 0, adaptive: 'skip', units: 2 }),
   spec('twocol-letter7', 'g98', { orientation: 0, units: 2, cer0: true }),

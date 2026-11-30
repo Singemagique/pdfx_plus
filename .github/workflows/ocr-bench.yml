@@ -12,7 +12,7 @@ name: OCR bench
 #   through the real coordinator with the runner's own thread count (so a dense page's units run
 #   on the helpers the app would give it), blocking on Windows only: letter10pt median ≤ 6 s at
 #   both n, and a Letter page filled with 6 pt text (smallprint6pt-letter) median ≤ 16 s at n = 1;
-#   smallprint6pt and smallprint6pt-letter on the 1.1.4 path (`:no-units`) are reported.
+#   smallprint6pt and smallprint6pt-letter read whole (`:no-units`) are reported.
 # - units: the 1.1.5 units A/B (dense pages split vs read whole, seeds 1–5 × Helvetica/Times;
 #   reported), and the memory of one dense page read by the page's thread and its helpers, against
 #   the same page read whole: each in a fresh process, at n = 4 (the runner has 4 vCPUs, where the

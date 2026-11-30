@@ -63,7 +63,7 @@
 //         A helper that dies, OOMs (n halves), errs or hits its unit watchdog is retired and its
 //         unit goes back to the queue; a unit that fails there twice, or once on the page's own
 //         thread, or a malformed batch, is a recognize failure of the page. A page's retry after
-//         ANY recognize failure is read whole (`noUnits`, the 1.1.4 path), so nothing that only
+//         ANY recognize failure is read whole (`noUnits`), so nothing that only
 //         the layout or a unit's crop provokes can cost a page that reads whole. When a page ends
 //         (cancel, result, failure) its batch is dropped; helpers finish the unit they are reading
 //         and the answer is discarded. A unit counts as a page for the 50-page recycle.
@@ -189,7 +189,7 @@ export interface CoordinatorDeps {
   /** `process.platform` (PER_WORKER depends on it); tests pass another. */
   platform?: string
   budgets?: Partial<Budgets>
-  /** Tests only (the bench's A/B): never split a pass, the 1.1.4 path. */
+  /** Tests only (the bench's A/B): never split a pass. */
   noUnits?: boolean
 }
 
@@ -2158,7 +2158,7 @@ export class Coordinator {
     // (PDFium must never render a page whose image the JPX pre-check refused).
     if (this.refuseIfTriaged(t)) return
     t.recognizeFailures++
-    // Whatever failed, the retry is the 1.1.4 read: no layout, no crops, no helpers.
+    // Whatever failed, the retry is a plain whole read: no layout, no crops, no helpers.
     t.noUnits = true
     // A crash or OOM on the adaptive pass's bigger raster is not retried (it would render and
     // recognise ~20 MP again): the page keeps its first result (fail).
