@@ -2501,6 +2501,11 @@ button.ocr-chip:hover {
   color: var(--ink-soft);
 }
 
+/* Beside that warning: Install from file…, for the user's own file that is gone. */
+.ocr-missing-install {
+  align-self: flex-start;
+}
+
 /* The manual route in a download prompt: the file's address, Copy link, Install from file…. */
 .ocr-lang-manual {
   display: flex;
