@@ -544,7 +544,7 @@ describe('Install from file… of a file PDFx can’t verify (D6)', () => {
       })
       expect(button('+ Add language')).toBeUndefined()
       await installAnyway()
-      expect(status()).toBe('“My Model” (not verified) is installed.')
+      expect(status()).toContain('“My Model” (not verified) is installed. To use it, remove')
       expect(chips()).toHaveLength(3)
       expect(chips().join()).not.toContain('My Model')
       expect(search()).not.toBeNull()
@@ -740,6 +740,125 @@ describe('one of the user’s own files that is gone', () => {
       'A language file you added is no longer available. Add it again with Install from file…, or remove it, before recognizing.'
     )
     expect(container.innerHTML).not.toContain(GONE)
+  })
+
+  describe('Install from file… beside the warning, with the most languages chosen', () => {
+    // Not GONE: installing it here names it for the rest of this file.
+    const BACK = 'qfb_back'
+    const install = (): HTMLButtonElement | undefined => button('Install from file…')
+    const note = (): string | null | undefined => q('.ocr-missing-note[role="status"]')?.textContent
+    const warning = (): string | null | undefined => q('.ocr-lang-missing')?.textContent
+
+    /** Press a focused button outside act() (React renders when the app would), until `done`. */
+    const press = async (el: HTMLButtonElement | undefined, done: () => void): Promise<void> => {
+      const env = globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }
+      env.IS_REACT_ACT_ENVIRONMENT = false
+      try {
+        el!.focus()
+        el!.click()
+        await vi.waitFor(done)
+        await settle()
+      } finally {
+        env.IS_REACT_ACT_ENVIRONMENT = true
+      }
+    }
+    const ask = (): Promise<void> =>
+      press(install(), () => expect(q('.ocr-untrusted')).not.toBeNull())
+
+    beforeEach(async () => {
+      api.installResult = NEEDS
+      api.untrustedResult = { ok: true, code: BACK }
+      await store.setSettings({ 'ocr.languages': ['eng', 'deu', BACK] })
+      await openDialog()
+      expect(chips()).toHaveLength(3)
+      expect(chips()[2]).toContain('· not installed')
+      expect(warning()).toContain('Add it again with Install from file…')
+      expect(button('+ Add language')).toBeUndefined() // so there is no way into the picker
+    })
+
+    it('the file added back clears its mark; focus stays in the dialog', async () => {
+      await ask()
+      expect(document.activeElement?.textContent).toBe(UNTRUSTED_COPY.cancel)
+      expect(install()).toBeUndefined() // one question at a time
+      expect(button(/^Recognize \d+ pages?$/)!.disabled).toBe(true)
+      expect(api.untrusted).toEqual([])
+      await press(button(UNTRUSTED_COPY.confirm), () => expect(note()).toBeTruthy())
+      expect(api.untrusted).toEqual([NEEDS.token])
+      expect(note()).toBe('“My Model” (not verified) is installed.')
+      expect(chips()).toEqual(['English', 'Deutsch — German', `My Model${NOT_VERIFIED}`])
+      expect(warning()).toBeUndefined()
+      expect(install()).toBeUndefined()
+      expect(q('.ocr-picker')).toBeNull() // never the list, which could add nothing
+      expect(document.activeElement).toBe(q('[aria-label="Remove My Model"]'))
+      expect(button(/^Recognize \d+ pages?$/)!.disabled).toBe(false)
+      expect(container.innerHTML).not.toContain(BACK)
+    })
+
+    it('a file main already knows needs no question', async () => {
+      api.items = [...api.items, { ...own(BACK), state: 'available' }]
+      api.installResult = { ok: true, code: BACK }
+      await press(install(), () => expect(note()).toBeTruthy())
+      expect(note()).toBe('“My Model” (not verified) is installed.')
+      expect(chips()[2]).toBe(`My Model${NOT_VERIFIED}`)
+      expect(document.activeElement).toBe(q('[aria-label="Remove My Model"]'))
+    })
+
+    it('Cancel and Esc discard the staged file, and focus goes back to the button', async () => {
+      await ask()
+      await press(button(UNTRUSTED_COPY.cancel), () => expect(q('.ocr-untrusted')).toBeNull())
+      expect(api.discarded).toEqual([NEEDS.token])
+      expect(document.activeElement).toBe(install())
+      await ask()
+      await act(async () => {
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })
+        )
+      })
+      expect(q('.ocr-untrusted')).toBeNull()
+      expect(api.discarded).toEqual([NEEDS.token, NEEDS.token])
+      expect(document.activeElement).toBe(install())
+      // Opening the picker (a chip's ✕ makes room for it) is a no as well.
+      await ask()
+      await click(q('[aria-label="Remove English"]'))
+      await click(button('+ Add language'))
+      expect(q('.ocr-untrusted')).toBeNull()
+      expect(q('.ocr-picker-list')).not.toBeNull()
+      expect(api.discarded).toHaveLength(3)
+      expect(api.untrusted).toEqual([])
+    })
+
+    it('a refused file says so beside the button, which keeps the focus', async () => {
+      api.untrustedResult = { ok: false, error: 'invalid-file' }
+      await ask()
+      await press(button(UNTRUSTED_COPY.confirm), () => expect(note()).toBeTruthy())
+      expect(note()).toBe(INSTALL_INVALID)
+      expect(chips()[2]).toContain('· not installed')
+      expect(document.activeElement).toBe(install())
+    })
+
+    it('with room, a different file is added and takes the focus, as any added language does', async () => {
+      api.untrustedResult = { ok: true, code: 'qhb_room' }
+      await click(q('[aria-label="Remove English"]'))
+      await ask()
+      await press(button(UNTRUSTED_COPY.confirm), () => expect(q('.ocr-untrusted')).toBeNull())
+      expect(chips()).toHaveLength(3)
+      expect(chips()[1]).toContain('· not installed')
+      expect(chips()[2]).toBe(`My Model${NOT_VERIFIED}`)
+      // Three again, so "+ Add language" is gone: the last chip's ✕, as for any language added.
+      expect(document.activeElement).toBe([...container.querySelectorAll('.ocr-lang-x')].at(-1))
+    })
+
+    it('a different file is installed but not added: the limit holds, and the note says what to do', async () => {
+      api.untrustedResult = { ok: true, code: 'qgb_othr' }
+      await ask()
+      await press(button(UNTRUSTED_COPY.confirm), () => expect(note()).toBeTruthy())
+      expect(note()).toBe(
+        '“My Model” (not verified) is installed. To use it, remove a language, then choose it with “+ Add language”.'
+      )
+      expect(chips()).toHaveLength(3)
+      expect(chips()[2]).toContain('· not installed')
+      expect(document.activeElement).toBe(install())
+    })
   })
 
   /** Both pages ended needs-language for `langs`; show the summary. */

@@ -1,11 +1,11 @@
 // The Recognize Text… / Replace Recognized Text… dialog (DESIGN.md §3.8 "Dialog", "Language
 // picker"), in the Sign dialog's modal pattern (focus trap, Esc). Pages scope, language chips with
 // a searchable picker (Included, Installed and Download groups with native names, sizes and the
-// host; CJK labelled; "Install from file…" in its footer, PR9; the user's own files in their own
-// group with a "Not verified" badge and Remove, after the "can't verify" confirmation, D6), the
-// auto-recognise settings, the
-// privacy line, the D8 wording and the D7 export
-// setting. Opening it asks the store to triage the collection (Stage 0 gate (b)), so the counts
+// host; CJK labelled; "Install from file…" in its footer, PR9, and beside the warning that one of
+// the user's own files is gone; those files in their own group with a "Not verified" badge and
+// Remove, after the "can't verify" confirmation, D6), the auto-recognise settings, the privacy
+// line, the D8 wording and the D7 export setting. Opening it asks the store to triage the
+// collection (Stage 0 gate (b)), so the counts
 // fill in as triage answers. Settings are saved when the user recognises, never on Cancel.
 //
 // "[✓] Fix page orientation for reading" (§3.8) is not shown: the engine always reads a page the
@@ -26,6 +26,7 @@ import {
   NOT_VERIFIED,
   UNTRUSTED_COPY,
   installErrorCopy,
+  installedCopy,
   langLabel,
   langMatches,
   langName,
@@ -269,9 +270,12 @@ export function RecognizeDialog({
   const box = useRef<HTMLDivElement | null>(null)
   /** What Esc does now (the picker first, then the dialog); read by the window guard. */
   const escape = useRef<() => void>(() => {})
-  /** Where focus goes after the render that unmounts the focused control. */
+  /**
+   * Where focus goes after the render that unmounts the focused control. 'install': back to where
+   * Install from file… was pressed, the picker (its search box) or beside the warning.
+   */
   const refocus = useRef<
-    { kind: 'add' } | { kind: 'search' } | { kind: 'chip'; index: number } | null
+    { kind: 'add' } | { kind: 'install' } | { kind: 'chip'; index: number } | null
   >(null)
 
   // The window guard (declared before the focus effect below, so its cleanup runs first and never
@@ -334,12 +338,14 @@ export function RecognizeDialog({
     refocus.current = null
     const xs = [...b.querySelectorAll<HTMLElement>('.ocr-lang-x:not(:disabled)')]
     const addBtn = b.querySelector<HTMLElement>('.ocr-add-lang')
+    const install =
+      want.kind === 'install'
+        ? (searchRef.current ?? b.querySelector<HTMLElement>('.ocr-missing-install'))
+        : null
     const target =
       want.kind === 'chip'
         ? (xs[want.index] ?? xs[want.index - 1] ?? addBtn)
-        : want.kind === 'search'
-          ? searchRef.current
-          : (addBtn ?? xs[xs.length - 1])
+        : (install ?? addBtn ?? xs[xs.length - 1])
     ;(target ?? tabStops(b)[0])?.focus()
   })
 
@@ -350,6 +356,11 @@ export function RecognizeDialog({
     pending.current = { packs: p, token: null }
     p?.discardUntrusted(token)
     setUntrusted(null)
+  }
+  const openPicker = (): void => {
+    dropUntrusted()
+    setInstallNote(null)
+    setPicking(true)
   }
   const closePicker = (): void => {
     dropUntrusted()
@@ -382,7 +393,7 @@ export function RecognizeDialog({
   const declineUntrusted = (): void => {
     if (testing) return
     dropUntrusted()
-    queueMicrotask(() => searchRef.current?.focus())
+    refocus.current = { kind: 'install' }
   }
   escape.current = () =>
     untrusted ? declineUntrusted() : consent ? closeConsent() : picking ? closePicker() : onClose()
@@ -449,6 +460,19 @@ export function RecognizeDialog({
           (c) => !isIncluded(c) && !packs.installed().has(c) && !installed.some((l) => l.code === c)
         )
       : []
+  /**
+   * A file was installed: choose its language if there is room (true: `add` has moved the focus),
+   * else say it is there.
+   */
+  const onInstalled = (code: string): boolean => {
+    const chosen = langs.includes(code)
+    if (!chosen && langs.length < MAX_LANGS) {
+      add(code)
+      return true
+    }
+    setInstallNote(installedCopy(code, chosen))
+    return false
+  }
   const installFromFile = async (): Promise<void> => {
     if (!packs) return
     setInstallNote(null)
@@ -458,8 +482,8 @@ export function RecognizeDialog({
       return
     }
     if (r.ok) {
-      if (langs.length < MAX_LANGS && !langs.includes(r.code)) add(r.code)
-      else setInstallNote(`${langName(r.code)} is installed.`)
+      // Beside the warning, the button goes with it once nothing is missing.
+      if (!onInstalled(r.code) && !picking) refocus.current = { kind: 'install' }
       return
     }
     if (r.error === 'needs-confirmation') {
@@ -479,14 +503,11 @@ export function RecognizeDialog({
     const r = await packs.installUntrusted(untrusted.token)
     setTesting(false)
     setUntrusted(null)
-    if (r.ok && langs.length < MAX_LANGS && !langs.includes(r.code)) {
-      add(r.code)
-      return
-    }
-    setInstallNote(r.ok ? `${langName(r.code)} is installed.` : installErrorCopy(r))
-    // The question took the focused button with it, and the picker's list is back. Through
-    // `refocus`, not a microtask: after the await, that would run before the search box is there.
-    refocus.current = { kind: 'search' }
+    if (!r.ok) setInstallNote(installErrorCopy(r))
+    else if (onInstalled(r.code)) return
+    // The question took the focused button with it. Through `refocus`, not a microtask: after the
+    // await, that would run before what takes the focus (the search box) is there.
+    refocus.current = { kind: 'install' }
   }
   /** Remove one of the user's own files: from this dialog's choice and the saved one too. */
   const removeUserFile = async (code: string): Promise<void> => {
@@ -624,7 +645,7 @@ export function RecognizeDialog({
                 className="sign-link ocr-add-lang"
                 aria-expanded={picking}
                 disabled={testing}
-                onClick={() => (picking ? closePicker() : setPicking(true))}
+                onClick={() => (picking ? closePicker() : openPicker())}
               >
                 + Add language
               </button>
@@ -633,6 +654,21 @@ export function RecognizeDialog({
           {notInstalled.length > 0 && !(picking && consentInfo) && (
             <p className="sign-module-hint ocr-lang-missing" role="note">
               {notInstalledCopy(notInstalled)}
+            </p>
+          )}
+          {/* What the warning asks for, here too: with the most languages chosen there is no
+              "+ Add language", so no way to the picker's own Install from file…. */}
+          {!picking && !untrusted && notInstalled.some(isUserLang) && (
+            <button
+              className="sign-link ocr-missing-install"
+              onClick={() => void installFromFile()}
+            >
+              Install from file…
+            </button>
+          )}
+          {!picking && !untrusted && installNote && (
+            <p className="sign-module-hint ocr-missing-note" role="status">
+              {installNote}
             </p>
           )}
           {picking && consentInfo && (
@@ -645,7 +681,7 @@ export function RecognizeDialog({
               />
             </div>
           )}
-          {picking && !consentInfo && untrusted && (
+          {!(picking && consentInfo) && untrusted && (
             <div
               className="ocr-picker ocr-untrusted"
               role="alertdialog"
