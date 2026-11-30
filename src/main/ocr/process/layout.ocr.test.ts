@@ -3,6 +3,8 @@
 //   wrapper turns into −1) must read exactly as they did before units;
 // - a Recognize that reuses a layout, and a Recognize after a layout nobody reused, give the hOCR of
 //   a fresh engine;
+// - when an allocation fails in the layout, the engine reads nothing more: a Recognize after it can
+//   report a page with no words as a success;
 // - the C++ wrapper (build/ocr-core/glue/wrapper.cpp) checks the bounds of every value it hands out
 //   and frees Tesseract's iterator.
 
@@ -13,8 +15,10 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import {
   createTess,
   fullPageParams,
+  type LayoutBlock,
   type Tess,
   type TessApi,
+  type TessError,
   type TessFactory
 } from '../../../shared/ocr/engine/tess-core'
 import type { Gray } from '../../../shared/ocr/preprocess/image'
@@ -22,7 +26,7 @@ import { REPO_ROOT, nodeModulesEnginePaths } from '../test-utils/engine-harness'
 import { ENGINE_DATA } from './engine-manifest'
 import { compileCore, gunzipTraineddata, loadGlue } from './engine-node'
 import { recognizePage, type RecognizeOutcome } from './recognize-core'
-import { TEXT_TYPES, UNIT_TUNING } from './unit-plan'
+import { TEXT_TYPES, UNIT_TUNING, planUnits } from './unit-plan'
 import { trialStrip } from './validate-lang'
 
 const W = 1275
@@ -76,6 +80,56 @@ async function rawEngine(): Promise<{ tess: Tess; api: TessApi }> {
     ['eng']
   )
   return { tess, api: apis[0] }
+}
+
+/** An engine whose memory refuses to grow past `limit.bytes`, as under memory pressure. */
+async function cappedEngine(limit: { bytes: number }): Promise<Tess> {
+  return createTess(
+    {
+      factory: (o) =>
+        factory({
+          ...o,
+          instantiateWasm: (imports, done) =>
+            o.instantiateWasm(imports, (inst, mod) => {
+              const memory = Object.values(inst.exports).find(
+                (x) => x instanceof WebAssembly.Memory
+              )!
+              // The glue's own heap growth calls this, and takes a throw as "no memory".
+              memory.grow = (pages) => {
+                if (memory.buffer.byteLength + pages * 65536 > limit.bytes)
+                  throw new RangeError('WebAssembly.Memory.grow(): Unable to grow instance memory')
+                return WebAssembly.Memory.prototype.grow.call(memory, pages)
+              }
+              done(inst, mod)
+            })
+        }),
+      wasmModule,
+      traineddata: { eng }
+    },
+    ['eng']
+  )
+}
+
+/** A 2200 × 2900 page of bitmap text in four blocks, past the ink gate. */
+function dense(): Gray {
+  const width = 2200
+  const height = 2900
+  const data = new Uint8Array(width * height).fill(255)
+  const words = ['HELLO', 'WORLD', 'RED', 'OLDER', 'WHEEL', 'LOWER', 'HOLE', 'DOOR', 'WE', 'HEROD']
+  let w = 0
+  for (const top of [100, 1500])
+    for (const left of [60, 1140])
+      for (let line = 0; line < 26; line++) {
+        let text = ''
+        for (; text.length < 44; w += 3) text += words[(w + line * line) % words.length] + ' '
+        const strip = trialStrip(text.slice(0, 44).trimEnd(), 3)
+        for (let y = 0; y < 21; y++)
+          data.set(
+            strip.data.subarray((40 + y) * strip.width + 40, (41 + y) * strip.width - 40),
+            (top + line * 50 + y) * width + left
+          )
+      }
+  return { width, height, data }
 }
 
 /** Two six-line paragraphs of bitmap text with a full-width rule between them. */
@@ -144,6 +198,75 @@ describe('tier 1: layout on the real glue', () => {
     expect(t.recognize(img, params).hocr === want).toBe(true)
     expect(t.stderrCount).toBe(0)
     t.end()
+  })
+
+  it('memory that cannot grow during the layout: OOM-shaped, whole or missing, never a read', async () => {
+    const img = dense()
+    const params = fullPageParams(300)
+    const blank: Gray = { width: 1200, height: 1600, data: new Uint8Array(1200 * 1600).fill(255) }
+    // Each engine has read another page before, like a thread in use.
+    const used = async (limit: { bytes: number }): Promise<Tess> => {
+      const t = await cappedEngine(limit)
+      t.recognize(blank, params)
+      return t
+    }
+    const free = await used({ bytes: Infinity })
+    const from = free.heapBytes()
+    const want = free.layout(img, params)!
+    const to = free.heapBytes()
+    expect(planUnits(want, img)).not.toBeNull()
+    expect(to).toBeGreaterThan(from)
+    free.end()
+
+    let oom = 0
+    const steps = 8
+    for (let i = 0; i < steps; i++) {
+      const limit = { bytes: Infinity }
+      const t = await used(limit)
+      expect(t.heapBytes()).toBe(from)
+      limit.bytes = from + Math.round(((to - from) * i) / steps / 65536) * 65536
+      const at = `limit ${limit.bytes}`
+      let failed: unknown = null
+      let blocks: LayoutBlock[] | null = null
+      let reads = 0
+      // The whole pipeline, with memory back as soon as the layout has returned.
+      try {
+        recognizePage(
+          {
+            recognize: (g, p) => {
+              reads++
+              return t.recognize(g, p)
+            },
+            layout: (g, p) => {
+              try {
+                blocks = t.layout(g, p)
+                return blocks
+              } finally {
+                limit.bytes = Infinity
+              }
+            },
+            recognizeLaidOut: () => t.recognizeLaidOut()
+          },
+          img,
+          300,
+          { langs: ['eng'], adaptive: false }
+        )
+      } catch (e) {
+        failed = e
+      }
+      // The layout ran (memory is back), and either it is the whole layout or the page fails.
+      expect(limit.bytes, at).toBe(Infinity)
+      if (failed === null) {
+        expect(blocks, at).toEqual(want)
+        continue
+      }
+      expect(failed, at).toMatchObject({ kind: expect.stringMatching(/^(oom|abort)$/) })
+      if ((failed as TessError).kind === 'oom') oom++
+      expect(reads, at).toBe(0)
+      expect(t.broken, at).toBe(true)
+      expect(() => t.recognize(img, params), at).toThrow(/no longer trusted/)
+    }
+    expect(oom).toBeGreaterThan(0)
   })
 
   it('the wrapper gives −1 for a row or field that does not exist', async () => {
