@@ -12,6 +12,11 @@
 // other block. Units are read with PSM 6 (one uniform block), so a crop is never laid out again:
 // over 672 one-line pieces of body text, PSM 3 read fewer words than PSM 6 on 5, PSM 6 fewer than
 // PSM 3 on 2, and neither read nothing [measured, Tesseract 5.5.5; no heading was among them].
+// PSM 6 also joins more words on noisy, low-resolution print, and cutting the block up is not why:
+// on 8 pages (7 Times) picked because splitting changed their joins, the whole read joined 26
+// words, the units 39 and one PSM 6 read of the whole column 35. PSM 3 crops joined 29, but their
+// mean CER was .0282: worse than the units' (.0210) on all 8, and the whole read's was .0267
+// [measured, Tesseract 5.5.5].
 //
 // PSM 6 reads every mark in its crop, where PSM 3's layout leaves marks beside the text (change
 // bars) out of the lines. So a crop keeps, on each row, only what lies within that row's line box
@@ -30,7 +35,9 @@
 //   horizontal rules inside the text (joined serifs), so those pages are read whole too
 //   [measured, Tesseract 5.5.5, seeds 1-20 of the 6 pt Letter page: Helvetica 20/20 pages split
 //   clean, blurred, tilted 2 degrees and noisy; Times 19/20 clean, 15/20 noisy, 0/20 blurred,
-//   7/20 tilted].
+//   7/20 tilted]. Those are first passes. An adaptive pass is planned on its own, and the noisy
+//   pages all got one: it split on 15/20 Helvetica and 0/20 Times pages [measured, the same
+//   pages], so noisy print gains less time.
 //   Telling a false rule from an underline PSM 3 would remove needs its own accuracy A/B;
 // - two blocks overlap, or a padded crop cannot be clipped clear of the other blocks;
 // - there are more blocks than units allowed (forms, newsletters: many small PSM 6 reads are
