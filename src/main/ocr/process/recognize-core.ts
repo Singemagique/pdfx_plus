@@ -528,7 +528,7 @@ function* pageSteps(
     opts.noUnits !== true &&
     unitLangs(opts.langs)
   // A dense PSM 3 pass: lay it out; split along that layout (the driver reads the units), or one
-  // Recognize reusing it (the same hOCR as a plain Recognize [measured, lane speed E3]).
+  // Recognize reusing it (the same hOCR as a plain Recognize: layout.ocr.test.ts and the replay).
   function* recogPass(
     id: string,
     image: Gray,

@@ -274,7 +274,7 @@ export interface Tess {
   layout(img: GrayImage, params: TessParams): LayoutBlock[] | null
   /**
    * Recognize the image the LAST call (`layout`) analysed, reusing its layout: the same hOCR as
-   * `recognize(img, params)` [measured, lane speed E3]. Throws unless the previous call on this
+   * `recognize(img, params)` (layout.ocr.test.ts checks). Throws unless the previous call on this
    * engine was a successful `layout` (any other call in between loads another image).
    */
   recognizeLaidOut(): TessRecognition

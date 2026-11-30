@@ -1,6 +1,5 @@
-// Units of a dense PSM 3 pass (lane speed, 1.1.5). Tesseract's LSTM time grows with the amount of
-// text (~4 ms a word here), and one Recognize runs on one thread, so a page full of small print
-// was one long serial read [measured: smallprint6pt-letter, 2,938 words, pass 1 = 98% of 14.5 s].
+// Units of a dense PSM 3 pass (1.1.5). Tesseract's LSTM time grows with the amount of text, and one
+// Recognize runs on one thread, so a page full of small print was one long serial read.
 // Splitting the pass along Tesseract's OWN layout (AnalyseLayout: blocks in reading order, their
 // text lines) lets the pieces run on idle recognize threads; their words are moved back into the
 // OCR copy's pixels and concatenated in that same reading order.
@@ -10,16 +9,17 @@
 //
 // A unit is a run of lines of ONE text block, cut only at a row that is entirely white and lies
 // strictly between two lines' boxes (never through a glyph), padded and clipped clear of every
-// other block. Units are read with PSM 6 (one uniform block): a one-line heading crop read with
-// PSM 3 can come back empty [measured, lane speed E2].
+// other block. Units are read with PSM 6 (one uniform block), so a crop is never laid out again:
+// over 672 one-line pieces of body text, PSM 3 read fewer words than PSM 6 on 5, PSM 6 fewer than
+// PSM 3 on 2, and neither read nothing [measured, Tesseract 5.5.5; no heading was among them].
 //
 // PSM 6 reads every mark in its crop, where PSM 3's layout leaves marks beside the text (change
 // bars) out of the lines. So a crop keeps, on each row, only what lies within that row's line box
-// (± lineMargin): beside it is white (`unitImage`). [measured: first pass, 68 split pages (13 dense
-// layouts and degradations, 3 fonts, seeds 1-2), stray-mark words / mean CER / pages whose CER is
-// over the whole read's by 0.0005: whole read 36 / .00091 / -, plain crops 68 / .00097 / 5, with a
-// 6 px margin 36 / .00092 / 0, with 2 px 36 / .00094 / 1. Pages with large initials lose a little of
-// what plain crops had gained: mean CER .00206 before, .00234 now, .00229 whole.]
+// (± lineMargin): beside it is white (`unitImage`). [measured, Tesseract 5.5.5: first pass, 62
+// split pages (12 dense layouts and degradations, 3 fonts, seeds 1-2), stray-mark words / mean CER /
+// pages whose CER is over the whole read's by 0.0005: whole read 36 / .00099 / -, plain crops 68 /
+// .00106 / 6, with a 6 px margin 36 / .00102 / 0, with 2 px 36 / .00103 / 0. Pages with large
+// initials lose what plain crops had gained: mean CER .00206 plain, .00234 at 6 px, .00228 whole.]
 //
 // The page is NOT split (null: one ordinary PSM 3 read, reusing the layout) when:
 // - any block is not horizontal text Tesseract reads line by line: tables, vertical text,
@@ -27,9 +27,10 @@
 //   with a horizontal rule or a picture (a letterhead, an invoice) gets no speed-up. A text crop
 //   that contains part of a rule would be read by PSM 6 without PSM 3's line removal;
 //   The limit is wider than real rules: on blurred or tilted serif print Tesseract reports FALSE
-//   horizontal rules inside the text (joined serifs, ~350-600 px long), so those pages are read
-//   whole too [measured, seeds 1-5 of the 6 pt Letter page: Helvetica 5/5 pages split clean,
-//   blurred, tilted 2 degrees and noisy; Times 4/5 clean, 4/5 noisy, 0/5 blurred, 0/5 tilted].
+//   horizontal rules inside the text (joined serifs), so those pages are read whole too
+//   [measured, Tesseract 5.5.5, seeds 1-20 of the 6 pt Letter page: Helvetica 20/20 pages split
+//   clean, blurred, tilted 2 degrees and noisy; Times 19/20 clean, 15/20 noisy, 0/20 blurred,
+//   7/20 tilted].
 //   Telling a false rule from an underline PSM 3 would remove needs its own accuracy A/B;
 // - two blocks overlap, or a padded crop cannot be clipped clear of the other blocks;
 // - there are more blocks than units allowed (forms, newsletters: many small PSM 6 reads are
@@ -135,18 +136,24 @@ export interface Unit {
 export const TEXT_TYPES: ReadonlySet<number> = new Set([0, 1, 2, 3, 8])
 
 /**
- * Languages whose dense pages are split. Only `eng` has been measured (lane speed A/B); dense
- * right-to-left, CJK and Indic pages, and the other Latin packs, stay whole until measured.
+ * Languages whose dense pages are split. Only `eng` has been measured (the units A/B); dense
+ * right-to-left, CJK and Indic pages, and the other Latin packs, stay whole until measured. Only
+ * bundled languages may be listed: a file the user can remove would take the engine of a page
+ * waiting for its units with it (recognize-thread.ts, `remove-data`).
  */
 export const UNIT_LANGS: ReadonlySet<string> = new Set(['eng'])
 
 export const UNIT_TUNING = {
   /**
-   * Despeckle ink components below which a pass is never laid out at all. Every tier-1 page is
-   * at or under 1,963 (letter10pt); smallprint6pt-letter has 14,849 [measured, lane speed].
+   * Despeckle ink components below which a pass is never laid out at all: smallprint6pt-letter has
+   * 14,849. Some sparser pages pass it (6 pt Times strips printed as a fax, up to 3,106): they are
+   * laid out, do not split, and read as they would whole [measured: the tier-2 sweep].
    */
   minInk: 3000,
-  /** The work one unit aims at (≈ 1 s of LSTM per 25k on an i9-12900K [measured]). */
+  /**
+   * The work one unit aims at. One thread read 25k of it in 1.1 s (the fastest tenth) to 1.4 s (the
+   * median) [measured, Tesseract 5.5.5, 672 units on a busy i9-12900K].
+   */
   minUnitWork: 20000,
   /** A text block with less work than this keeps the page whole (≈ 2 lines of body text). */
   minBlockWork: 2000,
