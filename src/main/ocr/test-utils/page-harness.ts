@@ -154,6 +154,9 @@ export async function pageHarness(thread: Recognizer): Promise<PageHarness> {
           page: frame,
           raster: keptRaster,
           renderDpi: keptRaster.dpi,
+          // As the coordinator's toPage once the page's triage verdict has arrived. A page the
+          // coordinator recognizes with no triage message records the render DPI instead, so a
+          // byte comparison with the app needs triage sent first (the rest of the page is equal).
           physDpi: triage.effectiveDpi ?? keptRaster.dpi,
           engineId: ENGINE_ID,
           dataHashes: Object.fromEntries(o.langs.map((l) => [l, ENGINE_DATA[l].sha256])),

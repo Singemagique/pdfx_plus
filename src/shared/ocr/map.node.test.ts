@@ -604,6 +604,71 @@ describe('PR6 post-processing', () => {
     expect(splitWideGaps(k)).toBe(k)
   })
 
+  // The guards below are each pinned by a mutant that removes or loosens them (#115 review).
+  const invoice = (): RawWord[] => [
+    charred('Invoice', 100, []),
+    charred('€97', 270, [24, 2]),
+    charred('due', 400, []),
+    charred('today', 500, [])
+  ]
+  const texts = (r: RawOcr): string[] =>
+    mapRawOcrPage(r, CTX).lines.flatMap((l) => l.words.map((w) => w.t))
+
+  it('splits horizontal lines only: never a rotated (90/180/270) or vertical line', () => {
+    expect(texts(raw(line(invoice())))).toEqual(['Invoice', '€', '97', 'due', 'today'])
+    for (const angle of [90, 180, 270])
+      expect(texts(raw(line(invoice(), { angle })))).toEqual(['Invoice', '€97', 'due', 'today'])
+    // Vertical text: no baseline and no textangle, a line box much taller than wide.
+    const vertical = line(invoice(), {
+      baseline: undefined,
+      bbox: { x0: 100, y0: 100, x1: 200, y1: 1200 }
+    })
+    expect(lineOrientation(vertical)).toBe(270)
+    expect(texts(raw(vertical))).toEqual(['Invoice', '€97', 'due', 'today'])
+  })
+
+  it('never cuts next to a zero-width char box (a mangled box gives no gap evidence)', () => {
+    for (const k of [0, 1]) {
+      const ws = invoice()
+      const b = ws[1].chars![k]
+      ws[1].chars![k] = { ...b, x1: b.x0 }
+      const l = line(ws)
+      expect(splitWideGaps(l)).toBe(l)
+    }
+  })
+
+  it('leaves a word alone when its char boxes are not one per code point', () => {
+    for (const text of ['€97x', '€9']) {
+      const ws = invoice()
+      ws[1] = { ...ws[1], text }
+      const l = line(ws)
+      expect(splitWideGaps(l)).toBe(l)
+    }
+  })
+
+  it('needs 3 × the line median gap between chars, so wide gaps around narrow letters stay', () => {
+    // x-height 10 (3 px) and word gaps of 8 px (4.8 px) leave 3 × the 3 px char gap (9 px) as the limit.
+    const at = (gap: number): RawLine =>
+      line(
+        [
+          charred('wide', 100, [3, 3, 3, 3]),
+          charred('million', 197, [3, 3, gap, 3, 3, 3, 3]),
+          charred('gaps', 360 + gap, [3, 3, 3, 3]),
+          charred('here', 457 + gap, [3, 3, 3, 3])
+        ],
+        { xHeight: 10 }
+      )
+    const l = at(7)
+    expect(splitWideGaps(l)).toBe(l)
+    expect(splitWideGaps(at(9)).words.map((w) => w.text)).toEqual([
+      'wide',
+      'mil',
+      'lion',
+      'gaps',
+      'here'
+    ])
+  })
+
   it('an upside-down copy (180° affine) gives lines at angle π, words running right to left', () => {
     const turn: MapContext = {
       ...CTX,
